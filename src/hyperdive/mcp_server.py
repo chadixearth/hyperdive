@@ -28,6 +28,7 @@ from hyperdive.protocol import (
     Rect,
     UiNode,
 )
+from hyperdive.reflex import ReflexConfig, ReflexEngine, ReflexGuard
 
 SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
 
@@ -240,6 +241,25 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "skill_id": {"type": "string", "default": ""},
                 "goal": {"type": "string", "default": ""},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "watch_reflex",
+        "description": (
+            "Watch the active window locally for up to duration_s seconds (<5ms local UIA reflex, "
+            "0 LLM calls) and automatically skip video ads ('Skip', 'Skip Ad') or dismiss benign "
+            "modals ('No thanks', 'Not now', 'Dismiss') the instant they appear."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "duration_s": {"type": "number", "default": 15.0, "minimum": 0.2, "maximum": 60.0},
+                "max_triggers": {"type": "integer", "default": 3, "minimum": 1, "maximum": 10},
+                "skip_ads": {"type": "boolean", "default": True},
+                "dismiss_modals": {"type": "boolean", "default": True},
+                "dismiss_cookies": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
@@ -645,6 +665,28 @@ class HyperDiveMcpServer:
                     }
                     for o in res.outcomes
                 ],
+            }
+
+        if name == "watch_reflex":
+            duration_s = max(0.2, min(60.0, float(args.get("duration_s", 15.0))))
+            max_triggers = max(1, min(10, int(args.get("max_triggers", 3))))
+            cfg = ReflexConfig(
+                skip_ads=bool(args.get("skip_ads", True)),
+                dismiss_modals=bool(args.get("dismiss_modals", True)),
+                dismiss_cookies=bool(args.get("dismiss_cookies", False)),
+            )
+            guard = ReflexGuard(
+                perception=self.perception,
+                executor=self.executor,
+                get_control_mode=lambda: self.control_mode,
+                engine=ReflexEngine(cfg),
+            )
+            actions = guard.watch_for(duration_s=duration_s, max_triggers=max_triggers)
+            return {
+                "control_mode": self.control_mode.value,
+                "duration_s": duration_s,
+                "triggered_count": len(actions),
+                "actions": actions,
             }
 
         raise KeyError(f"Unknown MCP tool: {name}")

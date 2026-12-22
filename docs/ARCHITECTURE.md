@@ -51,6 +51,7 @@ flowchart TB
 | `src/hyperdive/voice.py` | Pure-NumPy `<1 ms` VAD, WinMM instant-flush playback, pluggable ASR, and `<15 ms` voice/chat barge-in |
 | `src/hyperdive/live_omni.py` | Gemini 4 Live (`v1beta`, `thinkingLevel=MINIMAL`, `proactiveVideo`), Qwen3.5-Omni WebSocket adapters, and `PersistentLiveSession` (warm multi-turn WS) |
 | `src/hyperdive/recorder.py` | Show-Me-Once low-level Win32 `MacroRecorder` coalescing clicks, double-clicks, typing, and hotkeys into `ProceduralMemory` with privacy scrubbing |
+| `src/hyperdive/reflex.py` | Sub-5ms local `ReflexEngine` & `ReflexGuard` for auto-skipping video ads and dismissing benign modals with top-chrome & `SafetyPolicy` guards |
 | `src/hyperdive/spotlight.py` | Native Win32 `<5 ms` floating Spotlight bar (`Ctrl+Shift+Space`, `WDA_EXCLUDEFROMCAPTURE`) with live memory replay hints |
 | `src/hyperdive/mcp_server.py` | ToS-clean JSON-RPC 2.0 MCP stdio server (`10` tools incl. `inspect_screen`, `recall_memory`, `save_memory`, `replay_memory`) |
 | `src/hyperdive/ui_server.py` | Hardened `127.0.0.1` Companion UI server (strict CSP, Host check, CSRF token, zero `.innerHTML`, masked `.env` editor) |

@@ -29,8 +29,9 @@ HyperDive is an open-source, Windows-first alternative to OpenAI Skydive built a
 - **Native Hybrid Vision Grounding:** Standalone `AgentLoop` automatically crops the active window with a physical-pixel coordinate grid whenever an app has sparse UIA nodes (2D games, Canvas, Figma, Electron) on vision-capable providers (`Gemini`, `Claude`, `OpenAI`, `OpenRouter`).
 - **"Show Me Once, Replay in 15 ms" Macro Recorder (`src/hyperdive/recorder.py`):** Click **Record** (or run `hyperdive record "<skill>"`), demonstrate a workflow once, and save it into `ProceduralMemory` (automatically scrubbing secrets and sensitive windows) for instant zero-LLM replay.
 - **Global Spotlight Mini-Bar (`Ctrl+Shift+Space`, `src/hyperdive/spotlight.py`):** Native Win32 capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) floating command bar that pops up in `< 5 ms` over any app or game, previews instant memory matches as you type, and executes on `Enter`.
+- **Local `< 5 ms` Auto-Skip Ads & Modal Dismiss Reflex (`src/hyperdive/reflex.py`):** Deterministic event-driven UIA watcher (0 LLM calls) that clicks `"Skip"` / `"Skip Ad"` buttons and benign modals (`"No thanks"`, `"Not now"`, `"Dismiss"`) the instant they appear — while excluding browser tab/window chrome, sensitive windows, countdowns (`Skip in 5`), and any `SafetyPolicy`-protected buttons. Available automatically inside `AgentLoop`, as a Companion UI toggle, as MCP `watch_reflex`, and via `hyperdive guard --control`.
 - **Desktop Companion UI (`hyperdive ui`):** Editorial minimalist floating app (`127.0.0.1`, strict CSP without `'unsafe-inline'`, DNS-rebinding Host guard, CSRF token, zero `.innerHTML`, Chat/Voice selector, masked `.env` editor, learned memory telemetry, and live PiP preview).
-- **ToS-Clean MCP Server (`hyperdive mcp`):** Connects directly to **Antigravity, Claude Code, Codex CLI, and Gemini CLI** over local stdio with 10 tools (`get_screen_delta`, `inspect_screen`, `highlight`, `act_batch`, `wait_for_change`, `get_status`, `clear_hud`, `recall_memory`, `save_memory`, `replay_memory`) — zero OAuth scraping or token proxying.
+- **ToS-Clean MCP Server (`hyperdive mcp`):** Connects directly to **Antigravity, Claude Code, Codex CLI, and Gemini CLI** over local stdio with 11 tools (`get_screen_delta`, `inspect_screen`, `highlight`, `act_batch`, `wait_for_change`, `get_status`, `clear_hud`, `recall_memory`, `save_memory`, `replay_memory`, `watch_reflex`) — zero OAuth scraping or token proxying.
 - **UFO2-Style Background PiP Desktop (`hyperdive pip`):** Runs background apps inside an isolated Win32 secondary desktop (`CreateDesktopW`) so your primary mouse cursor is never hijacked.
 - **Hardcoded Client-Side Safety:** Starts in read-only **Tutor Mode** by default; physical-only `Ctrl+Shift+A` toggles Control Mode; irreversible actions (`pay`, `checkout`, `delete`, `send`, `publish`, passwords, UAC, destructive terminal commands) trigger a topmost Win32 Confirm Gate defaulting to **No**.
 
@@ -62,6 +63,9 @@ uv run hyperdive record "Save Chrome settings"
 
 # Global Spotlight Mini-Bar (Ctrl+Shift+Space from any app)
 uv run hyperdive spotlight --provider cerebras --control
+
+# Background Auto-Skip Ads & Modal Dismiss Guard (<5ms, 0 LLM calls)
+uv run hyperdive guard --control
 
 # Run as an MCP stdio server for Antigravity / Claude Code / Codex / Gemini CLI
 uv run hyperdive mcp

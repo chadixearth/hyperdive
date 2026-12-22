@@ -161,6 +161,7 @@ def test_mcp_stdio_handshake_tools_and_safety_gates() -> None:
         "recall_memory",
         "save_memory",
         "replay_memory",
+        "watch_reflex",
     } <= tool_names
 
     # Verify inspect_screen returns both text metadata and an MCP image/jpeg block!
@@ -233,6 +234,11 @@ def test_mcp_stdio_handshake_tools_and_safety_gates() -> None:
     assert danger_rep["replayed"] is False
     assert danger_rep["halted_reason"] == "user_denied:keyword:delete"
     assert len(driver.events) == 1  # No extra OS click!
+
+    # watch_reflex tool runs locally and returns clean structured summary.
+    rfx_res = srv.call_tool("watch_reflex", {"duration_s": 0.25, "max_triggers": 1})
+    assert rfx_res["control_mode"] == "control"
+    assert isinstance(rfx_res["actions"], list)
 
     # Last line was malformed JSON -> JSON-RPC -32700 Parse error
     assert replies[6]["error"]["code"] == -32700

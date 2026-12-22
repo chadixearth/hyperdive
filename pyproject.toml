@@ -1,6 +1,6 @@
 [project]
 name = "hyperdive"
-version = "0.2.0"
+version = "0.3.0"
 description = "Sub-second, model-agnostic, full-duplex Windows desktop computer-use agent with procedural memory, HUD overlay, MCP server, and PiP desktop"
 readme = "README.md"
 license = { text = "MIT" }

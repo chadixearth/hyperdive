@@ -26,6 +26,7 @@ from hyperdive.brain import BrainRouter
 from hyperdive.config import load_env_map, provider_statuses, resolve_provider
 from hyperdive.dpi import get_foreground_window_info
 from hyperdive.engine import PerceptionEngine
+from hyperdive.executor import SpeculativeExecutor
 from hyperdive.live_omni import (
     GeminiLiveAdapter,
     LiveSessionConfig,
@@ -37,6 +38,7 @@ from hyperdive.memory import ProceduralMemory
 from hyperdive.pip_desktop import PipDesktopSession
 from hyperdive.protocol import AbortReason, ControlMode, EpochClock
 from hyperdive.recorder import MacroRecorder
+from hyperdive.reflex import ReflexConfig, ReflexEngine, ReflexGuard
 from hyperdive.spotlight import SpotlightBar
 from hyperdive.voice import FullDuplexVoiceController
 
@@ -193,6 +195,8 @@ class HyperDiveUiController:
         self._memory = ProceduralMemory(db_path=config.repo_dir / ".hyperdive" / "memory.db")
         self._recorder = MacroRecorder()
         self._spotlight: SpotlightBar | None = None
+        self._reflex_guard: ReflexGuard | None = None
+        self._reflex_cfg = ReflexConfig(skip_ads=True, dismiss_modals=True, dismiss_cookies=False)
         self._live_session: PersistentLiveSession | None = None
         self._live_provider_key: str = ""
         self._pip: PipDesktopSession | None = None
@@ -282,6 +286,18 @@ class HyperDiveUiController:
                 },
                 "live_connected": bool(self._live_session and self._live_session.connected),
                 "spotlight_ready": bool(self._spotlight is not None),
+                "reflex": (
+                    self._reflex_guard.status()
+                    if self._reflex_guard is not None
+                    else {
+                        "active": False,
+                        "skip_ads": self._reflex_cfg.skip_ads,
+                        "dismiss_modals": self._reflex_cfg.dismiss_modals,
+                        "dismiss_cookies": self._reflex_cfg.dismiss_cookies,
+                        "triggered_count": 0,
+                        "last_action": None,
+                    }
+                ),
                 "providers": provider_statuses(),
                 "events": list(self._events)[-40:],
                 "mcp_snippets": build_mcp_snippets(self._config.repo_dir),
@@ -393,6 +409,68 @@ class HyperDiveUiController:
             self._spotlight.start()
         self._spotlight.toggle()
         return {"visible": self._spotlight.visible}
+
+    def set_reflex_guard(
+        self,
+        *,
+        enabled: bool,
+        skip_ads: bool = True,
+        dismiss_modals: bool = True,
+        dismiss_cookies: bool = False,
+    ) -> dict[str, Any]:
+        self._reflex_cfg = ReflexConfig(
+            skip_ads=skip_ads,
+            dismiss_modals=dismiss_modals,
+            dismiss_cookies=dismiss_cookies,
+        )
+        if not enabled:
+            if self._reflex_guard is not None:
+                self._reflex_guard.stop()
+            self._push_event("reflex", "Auto-Skip Ads & Modals Guard paused.")
+            return self.get_state()["reflex"]
+
+        if self._config.lazy_perception and self._perception is None:
+            # In headless/test lazy mode, record desired config without booting Win32 capture.
+            self._push_event("reflex", "Auto-Skip Ads & Modals Guard configured (standby).")
+            return {
+                "active": False,
+                "skip_ads": skip_ads,
+                "dismiss_modals": dismiss_modals,
+                "dismiss_cookies": dismiss_cookies,
+                "triggered_count": 0,
+                "last_action": None,
+            }
+
+        perc = self._ensure_perception()
+        if self._reflex_guard is not None:
+            self._reflex_guard.stop()
+        executor = SpeculativeExecutor(
+            epoch_clock=perc.clock,
+            hud=perc.hud,
+            killswitch=perc.killswitch,
+        )
+
+        def _on_reflex(res) -> None:
+            if res.matched:
+                verb = "Auto-clicked" if res.executed else "Highlighted (Tutor)"
+                self._push_event(
+                    "reflex",
+                    f"{verb} [{res.rule_name}] '{res.target_name}' in {res.elapsed_ms:.1f}ms.",
+                )
+
+        self._reflex_guard = ReflexGuard(
+            perception=perc,
+            executor=executor,
+            get_control_mode=lambda: self._control_mode,
+            engine=ReflexEngine(self._reflex_cfg),
+            on_action=_on_reflex,
+        )
+        self._reflex_guard.start()
+        self._push_event(
+            "reflex",
+            f"Auto-Skip Ads & Modals Guard ACTIVE ({self._control_mode.value.upper()} mode).",
+        )
+        return self._reflex_guard.status()
 
     def _submit_from_spotlight(self, goal: str) -> None:
         try:
@@ -670,6 +748,9 @@ class HyperDiveUiController:
 
     def close(self) -> None:
         self.stop_pip()
+        if self._reflex_guard is not None:
+            self._reflex_guard.stop()
+            self._reflex_guard = None
         if self._recorder.recording:
             self._recorder.stop()
         if self._spotlight is not None:
@@ -889,6 +970,15 @@ class HyperDiveUiServer:
                         return
                     if path == "/api/spotlight":
                         self._send_json(HTTPStatus.OK, parent.controller.toggle_spotlight())
+                        return
+                    if path == "/api/reflex":
+                        res = parent.controller.set_reflex_guard(
+                            enabled=bool(body.get("enabled", False)),
+                            skip_ads=bool(body.get("skip_ads", True)),
+                            dismiss_modals=bool(body.get("dismiss_modals", True)),
+                            dismiss_cookies=bool(body.get("dismiss_cookies", False)),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
                         return
                     if path == "/api/run":
                         res = parent.controller.start_run(

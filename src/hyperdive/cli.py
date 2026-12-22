@@ -31,6 +31,7 @@ from hyperdive.memory import ProceduralMemory
 from hyperdive.pip_desktop import PipDesktopSession
 from hyperdive.protocol import ControlMode
 from hyperdive.recorder import MacroRecorder
+from hyperdive.reflex import ReflexConfig, ReflexEngine, ReflexGuard
 from hyperdive.spotlight import SpotlightBar
 from hyperdive.ui_server import run_ui
 
@@ -140,6 +141,16 @@ def main(argv: list[str] | None = None) -> int:
     p_spot = sub.add_parser("spotlight", help="Run global Ctrl+Shift+Space Spotlight mini-bar")
     p_spot.add_argument("--provider", default="auto")
     p_spot.add_argument("--control", action="store_true")
+
+    p_guard = sub.add_parser(
+        "guard",
+        help="Run local <5ms background Auto-Skip Ads & Modal Dismiss Guard (0 LLM calls)",
+    )
+    p_guard.add_argument("--control", action="store_true", help="Click targets automatically (default Tutor highlights only)")
+    p_guard.add_argument("--duration", type=float, default=0.0, help="Seconds to run (0 = until Ctrl+C)")
+    p_guard.add_argument("--no-ads", action="store_true")
+    p_guard.add_argument("--no-modals", action="store_true")
+    p_guard.add_argument("--cookies", action="store_true", help="Also auto-click Reject/Essential cookie buttons")
 
     p_ui = sub.add_parser("ui", help="Launch the minimalist Desktop Companion UI")
     p_ui.add_argument("--port", type=int, default=8765)
@@ -425,6 +436,61 @@ def main(argv: list[str] | None = None) -> int:
             bar.stop()
             agent.close()
             mem.close()
+            perc.close()
+
+    if args.command == "guard":
+        from hyperdive.engine import PerceptionEngine
+        from hyperdive.executor import SpeculativeExecutor
+
+        mode_holder = {"mode": ControlMode.CONTROL if args.control else ControlMode.TUTOR}
+        perc = PerceptionEngine(enable_hud=True, enable_killswitch=True, enable_ocr=False)
+
+        def _toggle() -> None:
+            mode_holder["mode"] = (
+                ControlMode.CONTROL if mode_holder["mode"] == ControlMode.TUTOR else ControlMode.TUTOR
+            )
+            print(f"[Guard] Switched to {mode_holder['mode'].value.upper()} mode.")
+
+        if perc.killswitch is not None:
+            perc.killswitch._mode_toggle_callback = _toggle
+
+        executor = SpeculativeExecutor(
+            epoch_clock=perc.clock,
+            hud=perc.hud,
+            killswitch=perc.killswitch,
+        )
+        cfg = ReflexConfig(
+            skip_ads=not args.no_ads,
+            dismiss_modals=not args.no_modals,
+            dismiss_cookies=bool(args.cookies),
+        )
+        guard = ReflexGuard(
+            perception=perc,
+            executor=executor,
+            get_control_mode=lambda: mode_holder["mode"],
+            engine=ReflexEngine(cfg),
+            on_action=lambda r: print(
+                f"[Guard] {'CLICKED' if r.executed else 'HIGHLIGHTED'} [{r.rule_name}] "
+                f"'{r.target_name}' ({r.elapsed_ms:.1f}ms)"
+            ),
+        )
+        print(
+            f"HyperDive Auto-Skip Guard running in {mode_holder['mode'].value.upper()} mode "
+            f"(ads={cfg.skip_ads}, modals={cfg.dismiss_modals}, cookies={cfg.dismiss_cookies}) | "
+            "Ctrl+Shift+A to toggle | Ctrl+C to exit"
+        )
+        try:
+            if args.duration > 0:
+                guard.watch_for(duration_s=args.duration, max_triggers=100)
+            else:
+                guard.start()
+                while True:
+                    time.sleep(0.5)
+            return 0
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            guard.stop()
             perc.close()
 
     if args.command == "ui":

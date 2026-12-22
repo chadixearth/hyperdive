@@ -14,6 +14,7 @@ from hyperdive.input_os import InputDriver, Win32InputDriver
 from hyperdive.memory import ProceduralMemory, RecordedStep
 from hyperdive.policy import ConfirmCallback, SafetyPolicy, native_confirm_dialog
 from hyperdive.protocol import ActionBatch, ActionOp, ActionStep, BatchPreconditions, ControlMode, UiNode
+from hyperdive.reflex import ReflexEngine
 
 
 @dataclass(slots=True)
@@ -58,6 +59,8 @@ class AgentLoop:
         enable_memory: bool = True,
         streaming_exec: bool = True,
         auto_vision: bool = True,
+        reflex: ReflexEngine | None = None,
+        enable_reflex: bool = True,
     ) -> None:
         self._owns_perception = perception is None
         self.perception = perception or PerceptionEngine(
@@ -68,6 +71,9 @@ class AgentLoop:
         self.brain = brain
         self.streaming_exec = streaming_exec
         self.auto_vision = auto_vision
+        self.reflex: ReflexEngine | None = (
+            reflex if reflex is not None else (ReflexEngine() if enable_reflex else None)
+        )
         self._owns_memory = memory is None and enable_memory
         self.memory: ProceduralMemory | None = (
             memory if memory is not None else (ProceduralMemory() if enable_memory else None)
@@ -253,6 +259,44 @@ class AgentLoop:
                 step = self.perception.step(force_full=(turn == 1), update_hud=False)
                 node_hashes = self._update_node_map(step.delta)
             turn_epoch = step.delta.epoch
+
+            # Sub-5ms local reflex: clear blocking ads or benign modals before paying an LLM turn.
+            if self.reflex is not None and self.control_mode == ControlMode.CONTROL:
+                reflex_match = self.reflex.find_match(step.delta, node_map=self._node_map)
+                if reflex_match is not None:
+                    r_res = self.reflex.execute_match(
+                        reflex_match,
+                        epoch=turn_epoch,
+                        node_map=self._node_map,
+                        executor=self.executor,
+                        control_mode=self.control_mode,
+                    )
+                    turns.append(
+                        TurnRecord(
+                            turn=turn,
+                            epoch=turn_epoch,
+                            tier_used="reflex",
+                            model=f"reflex:{reflex_match.rule.name}",
+                            ttfa_ms=0.0,
+                            llm_total_ms=r_res.elapsed_ms,
+                            speech=f"Auto-cleared {reflex_match.rule.name}: {reflex_match.node.name}",
+                            execution=r_res.execution,
+                        )
+                    )
+                    if r_res.halted_reason == "epoch_interrupted":
+                        return AgentRunReport(
+                            goal=goal,
+                            provider="reflex",
+                            status="aborted",
+                            control_mode=self.control_mode,
+                            turns=turns,
+                            final_message="Aborted mid-reflex by hardware kill-switch/epoch change.",
+                        )
+                    history.append(
+                        f"turn {turn} local reflex cleared {reflex_match.rule.name} ({reflex_match.node.name})"
+                    )
+                    continue
+
             memory_hints = (
                 self.memory.format_hints(
                     goal,

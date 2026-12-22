@@ -37,6 +37,9 @@
     btnClearHud: document.getElementById("btn-clear-hud"),
     btnSpotlight: document.getElementById("btn-spotlight"),
     btnClearMemory: document.getElementById("btn-clear-memory"),
+    reflexBadge: document.getElementById("reflex-badge"),
+    btnReflexToggle: document.getElementById("btn-reflex-toggle"),
+    reflexMeta: document.getElementById("reflex-meta"),
     recBadge: document.getElementById("rec-badge"),
     recGoalInput: document.getElementById("rec-goal-input"),
     btnRecToggle: document.getElementById("btn-rec-toggle"),
@@ -202,6 +205,20 @@
       els.btnRecToggle.textContent = rec.active ? "Save Macro" : "Record";
     }
 
+    const rfx = state.reflex || { active: false, triggered_count: 0 };
+    if (els.reflexBadge && els.btnReflexToggle) {
+      els.reflexBadge.textContent = rfx.active ? `ON · ${rfx.triggered_count ?? 0}` : "OFF";
+      els.reflexBadge.className = rfx.active ? "badge badge-green" : "badge badge-neutral";
+      els.btnReflexToggle.textContent = rfx.active ? "Pause Auto-Skip Guard" : "Enable Auto-Skip Guard";
+      if (els.reflexMeta) {
+        els.reflexMeta.textContent = rfx.last_action
+          ? `Last: ${rfx.last_action.rule_name} (${rfx.last_action.target_name})`
+          : rfx.active
+          ? "Watching active window locally..."
+          : "Standby";
+      }
+    }
+
     if (state.input_mode && els.inputModeSelect.value !== state.input_mode) {
       els.inputModeSelect.value = state.input_mode;
     }
@@ -289,6 +306,14 @@
   if (els.btnSpotlight) {
     els.btnSpotlight.addEventListener("click", async () => {
       await apiPost("/api/spotlight", {});
+    });
+  }
+
+  if (els.btnReflexToggle) {
+    els.btnReflexToggle.addEventListener("click", async () => {
+      const isOn = Boolean(latestState && latestState.reflex && latestState.reflex.active);
+      await apiPost("/api/reflex", { enabled: !isOn, skip_ads: true, dismiss_modals: true });
+      await pollState();
     });
   }
 

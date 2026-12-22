@@ -41,7 +41,8 @@ Rules:
 4. Set `mode: "done"` with `actions: [{"op": "done"}]` once the goal is complete.
 5. If `memory_hints` lists similar past workflows or known app anchors, reuse matching labels/locations to act in fewer turns.
 6. If a screenshot with a cyan physical-pixel grid is attached (2D games/Canvas apps), click exact physical `[x, y]` coordinates directly.
-7. Never ask for or output passwords/secrets; client-side safety gates confirm irreversible actions automatically."""
+7. Before setting `mode: "done"`, verify the target content is unobstructed — clear any blocking popups, modals (`No thanks`, `Dismiss`, `Esc`), or `Skip Ad` buttons first.
+8. Never ask for or output passwords/secrets; client-side safety gates confirm irreversible actions automatically."""
 
 
 class IncrementalActionExtractor:

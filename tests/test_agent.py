@@ -251,3 +251,79 @@ def test_agent_auto_attaches_visual_grid_on_sparse_canvas_window() -> None:
         assert driver.actions == [("click", 420, 310, "left", 1)]
     finally:
         agent.close()
+
+
+def test_agent_auto_clears_youtube_skip_ad_reflex_before_llm_turn() -> None:
+    class _AdPerception:
+        def __init__(self) -> None:
+            self.clock = EpochClock(initial=1)
+            self.hud = None
+            self.killswitch = None
+            self.uia = _FakeUia()
+            self.calls = 0
+
+        def step(self, *, force_full: bool = False, update_hud: bool = False) -> _FakeStep:
+            self.calls += 1
+            win = ActiveWindow("MrBeast - YouTube - Google Chrome", "chrome.exe", Rect(0, 0, 1920, 1020), hwnd=55)
+            # First perception sees a blocking "Skip Ad" button; second sees clean video!
+            nodes = (
+                [UiNode(31, "Button", "Skip Ad", Rect(1300, 720, 110, 40), src="uia")]
+                if self.calls == 1
+                else [UiNode(32, "Button", "Pause (k)", Rect(40, 880, 48, 40), src="uia")]
+            )
+            return _FakeStep(
+                delta=ScreenDelta(
+                    epoch=self.clock.current,
+                    ts_ms=1797970000000,
+                    screen=(1920, 1080),
+                    active_window=win,
+                    mode="full",
+                    added=nodes,
+                )
+            )
+
+        def close(self) -> None:
+            pass
+
+    llm_calls = {"n": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        llm_calls["n"] += 1
+        payload = {"epoch": 1, "mode": "done", "speech": "Video playing cleanly.", "preconditions": {}, "actions": [{"op": "done"}]}
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': json.dumps(payload)}}]})}\n\n"
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, content=sse)
+
+    perc = _AdPerception()
+    driver = _RecordingDriver()
+    prov = ResolvedProvider(
+        name="deepseek",
+        api_style="openai",
+        base_url="https://mock.local/v1",
+        fast_model="deepseek-chat",
+        slow_model="deepseek-reasoner",
+        api_key_env=None,
+    )
+    brain = BrainRouter(prov, epoch_clock=perc.clock, transport=httpx.MockTransport(handler))
+    win = ActiveWindow("MrBeast - YouTube - Google Chrome", "chrome.exe", Rect(0, 0, 1920, 1020), hwnd=55)
+    agent = AgentLoop(
+        brain=brain,
+        perception=perc,  # type: ignore[arg-type]
+        control_mode=ControlMode.CONTROL,
+        driver=driver,
+        enable_hud=False,
+        enable_killswitch=False,
+        get_active_window=lambda: win,
+        memory=ProceduralMemory(":memory:"),
+    )
+    try:
+        rep = agent.run_goal("Watch MrBeast video", max_turns=4, verbose=False)
+        assert rep.status == "done"
+        assert rep.turns[0].tier_used == "reflex"
+        assert rep.turns[0].model == "reflex:skip_ad"
+        assert llm_calls["n"] == 1  # Turn 1 skipped ad locally without calling LLM!
+        assert driver.actions == [("click", 1355, 740, "left", 1)]
+    finally:
+        agent.close()
