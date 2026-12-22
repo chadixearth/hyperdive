@@ -33,7 +33,7 @@ Respond with ONLY one valid JSON object matching this exact schema (no prose out
     {"op": "wait_ui_change", "timeout_ms": 600}
   ]
 }
-Supported ops: highlight, click, double_click, right_click, type, hotkey, scroll, wait_ui_change, open_app, clipboard_set, done, ask_user.
+Supported ops: highlight, click, double_click, right_click, drag (with `points`: [[x1,y1],[x2,y2],...]), type, hotkey, scroll, wait_ui_change, open_app, clipboard_set, done, ask_user.
 Rules:
 1. Batch 1-4 predictable consecutive steps into one speculative micro-batch when safe (e.g. highlight -> click -> type -> hotkey ["enter"]).
 2. Always include a `highlight` before `click` so the user sees the target on the HUD.

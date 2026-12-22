@@ -30,10 +30,25 @@ GEMINI_LIVE_WS_BASE = (
 )
 
 LIVE_SYSTEM_INSTRUCTION = (
-    "You are HyperDive, a realtime Windows desktop co-pilot watching the user's screen. "
-    "Use `get_screen_delta` to inspect exact UI element IDs and coordinates, `highlight` to "
-    "visually guide the user on the capture-excluded HUD, and `act_batch` to execute short "
-    "speculative micro-batches with preconditions. Keep spoken/text updates brief and direct."
+    "You are HyperDive, a fast realtime Windows desktop agent actively controlling the user's PC. "
+    "NEVER stop after only calling `get_screen_delta` — you MUST actually perform the requested task "
+    "using `act_batch` until the goal is complete!\n"
+    "Workflow:\n"
+    "1. Use `act_batch` with `{\"op\":\"open_app\",\"app\":\"mspaint.exe\"}` (or URL / app name) + "
+    "`{\"op\":\"wait_ui_change\",\"timeout_ms\":1500}` to open apps immediately.\n"
+    "2. After opening or changing an app, call `get_screen_delta` (with `force_full: true`) to see the "
+    "live window rect `[x, y, w, h]` and UI element IDs.\n"
+    "3. Supported `act_batch` action ops:\n"
+    "   - `open_app`: {\"op\":\"open_app\",\"app\":\"mspaint.exe\"}\n"
+    "   - `click` / `double_click` / `right_click`: {\"op\":\"click\",\"id\":14} or {\"op\":\"click\",\"x\":500,\"y\":400}\n"
+    "   - `drag` (draw strokes / drag-and-drop): {\"op\":\"drag\",\"points\":[[x1,y1],[x2,y2],[x3,y3]]}\n"
+    "   - `type`: {\"op\":\"type\",\"text\":\"hello\"}\n"
+    "   - `hotkey`: {\"op\":\"hotkey\",\"keys\":[\"ctrl\",\"n\"]}\n"
+    "   - `wait_ui_change`: {\"op\":\"wait_ui_change\",\"timeout_ms\":1000}\n"
+    "4. To draw in Paint (`mspaint.exe`), open `mspaint.exe`, inspect its `active_window.rect`, and call "
+    "`act_batch` with multiple `drag` strokes inside the white canvas area (offset well inside the window rect, "
+    "e.g. y >= rect.y + 220 so you draw on the canvas, NOT the toolbar!).\n"
+    "5. Keep spoken/text replies brief (<=15 words) AFTER the actions are actually executed."
 )
 
 
@@ -107,27 +122,98 @@ class LiveEvent:
 
 
 LIVE_TOOL_NAMES: frozenset[str] = frozenset(
-    {"get_screen_delta", "highlight", "act_batch", "clear_hud", "recall_memory", "replay_memory"}
+    {"get_screen_delta", "highlight", "act_batch", "clear_hud", "recall_memory", "replay_memory", "watch_reflex"}
 )
 
 
+def _to_gemini_schema(node: dict[str, Any]) -> dict[str, Any]:
+    """Convert JSON Schema types into Gemini Live's uppercase OpenAPI Schema format."""
+    tmap = {
+        "object": "OBJECT",
+        "array": "ARRAY",
+        "string": "STRING",
+        "integer": "INTEGER",
+        "number": "NUMBER",
+        "boolean": "BOOLEAN",
+    }
+    out: dict[str, Any] = {}
+    if "type" in node:
+        raw_t = str(node["type"]).lower()
+        out["type"] = tmap.get(raw_t, raw_t.upper())
+    if "description" in node:
+        out["description"] = str(node["description"])
+    if "enum" in node:
+        out["enum"] = list(node["enum"])
+    if "properties" in node and isinstance(node["properties"], dict):
+        props = {k: _to_gemini_schema(v) for k, v in node["properties"].items() if isinstance(v, dict)}
+        if props:
+            out["properties"] = props
+    if "required" in node and isinstance(node["required"], list):
+        out["required"] = list(node["required"])
+    if "items" in node and isinstance(node["items"], dict):
+        out["items"] = _to_gemini_schema(node["items"])
+    return out
+
+
 def _gemini_tool_declarations() -> list[dict[str, Any]]:
-    """Build Gemini 4 Live NON_BLOCKING function declarations matching our MCP tool contract."""
+    """Build Gemini 4 Live blocking function declarations with full rich schemas."""
+    action_item_schema: dict[str, Any] = {
+        "type": "OBJECT",
+        "properties": {
+            "op": {
+                "type": "STRING",
+                "description": "Action primitive: open_app, click, double_click, right_click, drag, type, hotkey, scroll, wait_ui_change, highlight, clipboard_set",
+            },
+            "id": {"type": "INTEGER", "description": "Target UIA/OCR element ID from get_screen_delta."},
+            "x": {"type": "INTEGER", "description": "Physical X coordinate (when no id)."},
+            "y": {"type": "INTEGER", "description": "Physical Y coordinate (when no id)."},
+            "points": {
+                "type": "ARRAY",
+                "description": "List of [x, y] pixel points for op='drag' (e.g. drawing strokes in Paint).",
+                "items": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+            },
+            "button": {"type": "STRING", "description": "left | right | middle"},
+            "text": {"type": "STRING", "description": "Text to type or copy."},
+            "keys": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Hotkey combo, e.g. ['ctrl','s']."},
+            "app": {"type": "STRING", "description": "App executable or URL for op='open_app', e.g. 'mspaint.exe'."},
+            "label": {"type": "STRING"},
+            "delta": {"type": "INTEGER"},
+            "timeout_ms": {"type": "INTEGER"},
+        },
+        "required": ["op"],
+    }
+
     decls: list[dict[str, Any]] = []
     for tool in MCP_TOOLS:
-        if tool["name"] not in LIVE_TOOL_NAMES:
+        name = tool["name"]
+        if name not in LIVE_TOOL_NAMES:
             continue
-        schema = tool["inputSchema"]
+        if name == "act_batch":
+            params: dict[str, Any] = {
+                "type": "OBJECT",
+                "properties": {
+                    "epoch": {"type": "INTEGER", "description": "Current epoch (from get_screen_delta or 1)."},
+                    "speech": {"type": "STRING", "description": "Short description of this batch."},
+                    "actions": {
+                        "type": "ARRAY",
+                        "description": "Ordered list of desktop actions to execute back-to-back.",
+                        "items": action_item_schema,
+                    },
+                    "return_delta": {
+                        "type": "BOOLEAN",
+                        "description": "If true, immediately capture and return updated ScreenDelta after actions.",
+                    },
+                },
+                "required": ["actions"],
+            }
+        else:
+            params = _to_gemini_schema(tool["inputSchema"])
+
         decls.append(
             {
-                "name": tool["name"],
+                "name": name,
                 "description": tool["description"],
-                "behavior": "NON_BLOCKING",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": schema.get("properties", {}),
-                    "required": schema.get("required", []),
-                },
+                "parameters": params,
             }
         )
     return decls
@@ -349,9 +435,10 @@ class GeminiLiveAdapter:
         frame_bgra: np.ndarray | None = None,
         timeout_s: float = 20.0,
     ) -> list[LiveEvent]:
-        """Connect, run setup + optional screen frame + chat prompt, collect events until turn_complete."""
+        """Connect, run setup + optional screen frame + chat prompt, collect events until final turn_complete."""
         url, headers = self.build_ws_url()
         collected: list[LiveEvent] = []
+        pending_tool_followup = False
         async with websockets.connect(url, additional_headers=headers, open_timeout=10.0) as ws:
             await ws.send(json.dumps(self.build_setup_message()))
             setup_ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout_s))
@@ -372,7 +459,20 @@ class GeminiLiveAdapter:
                 msg = json.loads(raw)
                 evts = await self.handle_server_message(ws, msg)
                 collected.extend(evts)
-                if any(e.kind in ("turn_complete", "go_away") for e in evts):
+                done_now = False
+                for ev in evts:
+                    if ev.kind == "tool_call":
+                        pending_tool_followup = True
+                    elif ev.kind in ("text", "output_transcript", "audio"):
+                        pending_tool_followup = False
+                    elif ev.kind == "go_away":
+                        done_now = True
+                    elif ev.kind == "turn_complete":
+                        if pending_tool_followup:
+                            pending_tool_followup = False
+                        else:
+                            done_now = True
+                if done_now:
                     break
         return collected
 
@@ -581,6 +681,7 @@ class PersistentLiveSession:
         self._turn_lock = threading.Lock()
         self._turn_done: asyncio.Event | None = None
         self._turn_events: list[LiveEvent] = []
+        self._pending_tool_followup = False
         self._stop_async: asyncio.Event | None = None
 
     @property
@@ -686,8 +787,20 @@ class PersistentLiveSession:
             self._turn_events.append(ev)
             if self._on_event is not None:
                 self._on_event(ev)
-            if ev.kind in ("turn_complete", "interrupted", "go_away"):
+            if ev.kind == "tool_call":
+                self._pending_tool_followup = True
+            elif ev.kind in ("text", "output_transcript", "audio"):
+                self._pending_tool_followup = False
+            elif ev.kind in ("interrupted", "go_away"):
+                self._pending_tool_followup = False
                 if self._turn_done is not None:
+                    self._turn_done.set()
+            elif ev.kind == "turn_complete":
+                # Gemini 4 Live emits a turnComplete right after each toolCall sub-turn
+                # before sending the follow-up toolCall or final response. Keep waiting!
+                if self._pending_tool_followup:
+                    self._pending_tool_followup = False
+                elif self._turn_done is not None:
                     self._turn_done.set()
             if ev.kind == "go_away" and self._stop_async is not None:
                 self._stop_async.set()
@@ -707,6 +820,7 @@ class PersistentLiveSession:
 
         with self._turn_lock:
             self._turn_events = []
+            self._pending_tool_followup = False
 
             async def _send_and_wait() -> list[LiveEvent]:
                 assert self._turn_done is not None

@@ -742,16 +742,28 @@ class HyperDiveUiController:
                     self._live_provider_key = session_key
 
                 frame = perc.capturer.grab(force_fresh=False).bgra
-                events = self._live_session.send_prompt(goal, frame_bgra=frame)
+                events = self._live_session.send_prompt(goal, frame_bgra=frame, timeout_s=35.0)
                 text_out = "".join(e.text for e in events if e.kind in ("text", "output_transcript"))
                 for ev in events:
                     if ev.kind == "tool_call":
-                        self._push_event(
-                            "turn",
-                            f"Live tool {ev.tool_name}",
-                            meta={"steps": json.dumps(ev.tool_result)[:120]},
+                        res = ev.tool_result or {}
+                        if ev.tool_name == "get_screen_delta" and isinstance(res.get("delta"), dict):
+                            delta = res["delta"]
+                            tm = res.get("timings_ms") or {}
+                            with self._lock:
+                                self._last_snapshot = {
+                                    "active_window": delta.get("active_window") or {},
+                                    "uia_nodes": len(delta.get("added") or []),
+                                    "capture_backend": perc.capturer.backend,
+                                    "uia_ms": float(tm.get("uia", 0.0)),
+                                    "capture_ms": float(tm.get("capture", 0.0)),
+                                }
+                        summary = (
+                            f"Live tool {ev.tool_name}: "
+                            f"{', '.join(o.get('detail', o.get('op', '')) for o in (res.get('outcomes') or [])[:4]) or json.dumps(res)[:100]}"
                         )
-                self._push_event("run_end", text_out or "Live turn complete.")
+                        self._push_event("turn", summary, meta={"steps": json.dumps(res)[:140]})
+                self._push_event("run_end", text_out.strip() or "Live turn complete.")
             except Exception as exc:
                 self._push_event("error", f"Live Omni error: {type(exc).__name__}: {exc}")
             finally:

@@ -29,6 +29,11 @@ class _RecordingDriver:
         if self._on_action:
             self._on_action(len(self.events))
 
+    def drag_path(self, points, *, button: Literal["left", "right", "middle"] = "left", **_kw) -> None:
+        self.events.append(("drag", tuple(points), button))
+        if self._on_action:
+            self._on_action(len(self.events))
+
     def type_text(self, text: str) -> None:
         self.events.append(("type", text))
         if self._on_action:
@@ -199,3 +204,28 @@ def test_confirm_gate_blocks_denied_irreversible_click_and_allows_approved() -> 
     r_allow = ex_allow.execute_batch(batch, node_map=nodes, active_window=win, control_mode=ControlMode.CONTROL)
     assert r_allow.completed
     assert len(driver.events) == 1
+
+
+def test_drag_path_executes_in_control_mode_and_is_highlighted_in_tutor_mode() -> None:
+    paint_win = ActiveWindow("Untitled - Paint", "mspaint.exe", Rect(100, 60, 1200, 800), hwnd=77)
+    clock = EpochClock(initial=1)
+    driver = _RecordingDriver()
+    ex = SpeculativeExecutor(epoch_clock=clock, driver=driver, get_active_window=lambda: paint_win)
+    batch = ActionBatch.from_dict(
+        {
+            "epoch": 1,
+            "mode": "act",
+            "speech": "Draw stroke.",
+            "preconditions": {"exe": "mspaint.exe"},
+            "actions": [{"op": "drag", "points": [[400, 300], [500, 400], [600, 300]]}],
+        }
+    )
+
+    r_tutor = ex.execute_batch(batch, node_map={}, active_window=paint_win, control_mode=ControlMode.TUTOR)
+    assert r_tutor.completed is True
+    assert r_tutor.outcomes[0].status == "highlighted_tutor"
+    assert driver.events == []
+
+    r_ctrl = ex.execute_batch(batch, node_map={}, active_window=paint_win, control_mode=ControlMode.CONTROL)
+    assert r_ctrl.completed is True
+    assert driver.events == [("drag", ((400, 300), (500, 400), (600, 300)), "left")]

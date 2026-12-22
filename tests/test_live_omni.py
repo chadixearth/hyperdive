@@ -151,7 +151,10 @@ def test_gemini_live_chat_mode_websocket_tools_and_interruption() -> None:
         assert "outputAudioTranscription" in setup
         assert setup["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MINIMAL"
         assert setup["proactivity"] == {"proactiveVideo": True}
-        assert setup["tools"][0]["functionDeclarations"][0]["behavior"] == "NON_BLOCKING"
+        decl_names = {d["name"] for d in setup["tools"][0]["functionDeclarations"]}
+        assert {"get_screen_delta", "act_batch", "highlight", "watch_reflex"} <= decl_names
+        # Blocking tool calls (no NON_BLOCKING) so Gemini waits for toolResponse before turnComplete!
+        assert "behavior" not in setup["tools"][0]["functionDeclarations"][0]
 
         # Verify realtimeInput used `video` and `text` (never deprecated `media`)
         assert "video" in received_client_msgs[1]["realtimeInput"]

@@ -415,6 +415,12 @@ class SpeculativeExecutor:
             self._driver.click(x, y, button="right", clicks=1)
             return f"right_click({x},{y})"
 
+        if step.op == ActionOp.DRAG:
+            if len(step.points) < 2:
+                raise ValueError("Action 'drag' requires at least 2 [x, y] points")
+            self._driver.drag_path(step.points, button=step.button)
+            return f"drag({len(step.points)} pts)"
+
         if step.op == ActionOp.TYPE:
             if target_node is not None or (step.x is not None and step.y is not None):
                 x, y = self._resolve_xy(step, target_node)

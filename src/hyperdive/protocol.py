@@ -187,6 +187,7 @@ class ActionOp(StrEnum):
     CLICK = "click"
     DOUBLE_CLICK = "double_click"
     RIGHT_CLICK = "right_click"
+    DRAG = "drag"
     TYPE = "type"
     HOTKEY = "hotkey"
     SCROLL = "scroll"
@@ -205,6 +206,7 @@ class ActionStep:
     id: int | None = None
     x: int | None = None
     y: int | None = None
+    points: tuple[tuple[int, int], ...] = ()
     button: Literal["left", "right", "middle"] = "left"
     text: str = ""
     keys: tuple[str, ...] = ()
@@ -223,11 +225,22 @@ class ActionStep:
         btn = str(data.get("button", "left")).strip().lower()
         if btn not in ("left", "right", "middle"):
             btn = "left"
+        raw_pts = data.get("points") or []
+        pts: list[tuple[int, int]] = []
+        if isinstance(raw_pts, list):
+            for p in raw_pts:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    pts.append((int(p[0]), int(p[1])))
+                elif isinstance(p, dict) and "x" in p and "y" in p:
+                    pts.append((int(p["x"]), int(p["y"])))
+        if not pts and data.get("x") is not None and data.get("y") is not None and data.get("to_x") is not None and data.get("to_y") is not None:
+            pts = [(int(data["x"]), int(data["y"])), (int(data["to_x"]), int(data["to_y"]))]
         return cls(
             op=op,
             id=int(data["id"]) if data.get("id") is not None else None,
             x=int(data["x"]) if data.get("x") is not None else None,
             y=int(data["y"]) if data.get("y") is not None else None,
+            points=tuple(pts),
             button=btn,  # type: ignore[arg-type]
             text=str(data.get("text", "")),
             keys=keys,

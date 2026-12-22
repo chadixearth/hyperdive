@@ -118,6 +118,15 @@ class InputDriver(Protocol):
         clicks: int = 1,
     ) -> None: ...
 
+    def drag_path(
+        self,
+        points: Sequence[tuple[int, int]],
+        *,
+        button: Literal["left", "right", "middle"] = "left",
+        step_px: int = 12,
+        step_delay_s: float = 0.002,
+    ) -> None: ...
+
     def type_text(self, text: str) -> None: ...
 
     def hotkey(self, keys: Sequence[str]) -> None: ...
@@ -262,6 +271,49 @@ class Win32InputDriver:
             events.append(self._make_mouse(nx, ny, down_f | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK))
             events.append(self._make_mouse(nx, ny, up_f | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK))
         self._send(events)
+
+    def drag_path(
+        self,
+        points: Sequence[tuple[int, int]],
+        *,
+        button: Literal["left", "right", "middle"] = "left",
+        step_px: int = 12,
+        step_delay_s: float = 0.002,
+    ) -> None:
+        """Hold mouse button down, drag smoothly along points (e.g. Paint drawing), and release cleanly."""
+        if len(points) < 2:
+            return
+        if button == "right":
+            down_f, up_f = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+        elif button == "middle":
+            down_f, up_f = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
+        else:
+            down_f, up_f = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+
+        move_f = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+        x0, y0 = int(points[0][0]), int(points[0][1])
+        nx0, ny0 = self._abs_coords(x0, y0)
+        self._send([self._make_mouse(nx0, ny0, move_f)])
+        time.sleep(0.004)
+        self._send([self._make_mouse(nx0, ny0, down_f | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
+        last_nx, last_ny = nx0, ny0
+        try:
+            prev_x, prev_y = x0, y0
+            for raw_x, raw_y in points[1:]:
+                tx, ty = int(raw_x), int(raw_y)
+                dist = ((tx - prev_x) ** 2 + (ty - prev_y) ** 2) ** 0.5
+                steps = max(1, min(60, int(dist / max(4, step_px))))
+                for i in range(1, steps + 1):
+                    frac = i / float(steps)
+                    ix = int(round(prev_x + (tx - prev_x) * frac))
+                    iy = int(round(prev_y + (ty - prev_y) * frac))
+                    last_nx, last_ny = self._abs_coords(ix, iy)
+                    self._send([self._make_mouse(last_nx, last_ny, move_f)])
+                    if step_delay_s > 0:
+                        time.sleep(step_delay_s)
+                prev_x, prev_y = tx, ty
+        finally:
+            self._send([self._make_mouse(last_nx, last_ny, up_f | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
 
     def type_text(self, text: str) -> None:
         if not text:

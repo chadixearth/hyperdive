@@ -116,7 +116,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "actions": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "Ordered list of ActionStep objects (highlight, click, type, hotkey, scroll, wait_ui_change, open_app, clipboard_set).",
+                    "description": "Ordered list of ActionStep objects (highlight, click, double_click, right_click, drag, type, hotkey, scroll, wait_ui_change, open_app, clipboard_set).",
                 },
                 "return_delta": {
                     "type": "boolean",
