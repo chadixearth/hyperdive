@@ -1,0 +1,675 @@
+"""Local authenticated HTTP server and Edge app-mode launcher for the HyperDive Companion UI."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+from urllib.parse import urlparse
+import webbrowser
+
+from hyperdive import __version__
+from hyperdive.agent import AgentLoop
+from hyperdive.brain import BrainRouter
+from hyperdive.config import provider_statuses, resolve_provider
+from hyperdive.dpi import get_foreground_window_info
+from hyperdive.engine import PerceptionEngine
+from hyperdive.mcp_server import HyperDiveMcpServer
+from hyperdive.protocol import AbortReason, ControlMode, EpochClock
+
+STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
+
+ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GROQ_API_KEY",
+        "OPENAI_API_KEY",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_MODEL",
+        "HYPERDIVE_PROVIDER",
+        "HYPERDIVE_FAST_MODEL",
+        "HYPERDIVE_SLOW_MODEL",
+    }
+)
+
+CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "connect-src 'self'; "
+    "img-src 'self' data:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
+
+
+def save_dotenv_key(env_path: Path, key: str, value: str) -> None:
+    """Safely update a single allowlisted key in a local git-ignored .env file."""
+    clean_key = key.strip()
+    if clean_key not in ALLOWED_ENV_KEYS:
+        raise ValueError(f"Unsupported configuration key: {clean_key!r}")
+    # Strip CR/LF to prevent newline injection into .env files.
+    clean_val = value.replace("\r", "").replace("\n", "").strip()
+
+    lines: list[str] = []
+    if env_path.is_file():
+        lines = env_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+
+    updated = False
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            existing_k = stripped.split("=", 1)[0].strip()
+            if existing_k == clean_key:
+                new_lines.append(f"{clean_key}={clean_val}")
+                updated = True
+                continue
+        new_lines.append(line)
+
+    if not updated:
+        new_lines.append(f"{clean_key}={clean_val}")
+
+    tmp_path = env_path.with_suffix(".env.tmp")
+    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    tmp_path.replace(env_path)
+
+
+def build_mcp_snippets(repo_dir: Path) -> dict[str, dict[str, str]]:
+    """Generate copy-ready, 100% ToS-compliant MCP subscription connector snippets."""
+    repo_str = str(repo_dir.resolve())
+    uv_bin = shutil.which("uv") or "uv"
+
+    antigravity_json = json.dumps(
+        {
+            "mcpServers": {
+                "hyperdive": {
+                    "command": uv_bin,
+                    "args": ["--directory", repo_str, "run", "hyperdive", "mcp"],
+                }
+            }
+        },
+        indent=2,
+    )
+    claude_cmd = f'claude mcp add hyperdive -- "{uv_bin}" --directory "{repo_str}" run hyperdive mcp'
+    codex_toml = (
+        "[mcp_servers.hyperdive]\n"
+        f'command = "{uv_bin.replace("\\", "\\\\")}"\n'
+        f'args = ["--directory", "{repo_str.replace("\\", "\\\\")}", "run", "hyperdive", "mcp"]'
+    )
+    gemini_json = json.dumps(
+        {
+            "mcpServers": {
+                "hyperdive": {
+                    "command": uv_bin,
+                    "args": ["--directory", repo_str, "run", "hyperdive", "mcp"],
+                }
+            }
+        },
+        indent=2,
+    )
+
+    return {
+        "antigravity": {
+            "label": "Antigravity",
+            "hint": "Paste into ~/.gemini/config/mcp_config.json (or Antigravity MCP settings).",
+            "snippet": antigravity_json,
+        },
+        "claude_code": {
+            "label": "Claude Code",
+            "hint": "Run once in PowerShell to attach HyperDive to your official Claude Code CLI.",
+            "snippet": claude_cmd,
+        },
+        "codex": {
+            "label": "Codex CLI",
+            "hint": "Append to ~/.codex/config.toml to connect your official Codex CLI.",
+            "snippet": codex_toml,
+        },
+        "gemini_cli": {
+            "label": "Gemini CLI",
+            "hint": "Add to ~/.gemini/settings.json under mcpServers.",
+            "snippet": gemini_json,
+        },
+    }
+
+
+@dataclass(slots=True)
+class UiRuntimeConfig:
+    repo_dir: Path
+    enable_hud: bool = True
+    enable_killswitch: bool = True
+    lazy_perception: bool = False
+
+
+class HyperDiveUiController:
+    """Thread-safe controller backing the local Companion UI HTTP/SSE endpoints."""
+
+    def __init__(self, config: UiRuntimeConfig) -> None:
+        self._config = config
+        self._lock = threading.Lock()
+        self._control_mode = ControlMode.TUTOR
+        self._running = False
+        self._active_goal = ""
+        self._worker: threading.Thread | None = None
+        self._events: deque[dict[str, Any]] = deque(maxlen=120)
+        self._event_seq = 0
+        self._event_cond = threading.Condition(self._lock)
+        self._perception: PerceptionEngine | None = None
+        self._fallback_clock = EpochClock(initial=1)
+        self._last_snapshot: dict[str, Any] = {
+            "active_window": {"title": "", "exe": "", "rect": [0, 0, 0, 0]},
+            "uia_nodes": 0,
+            "capture_backend": "standby",
+            "uia_ms": 0.0,
+            "capture_ms": 0.0,
+        }
+
+        if not config.lazy_perception:
+            self._ensure_perception()
+
+        self._push_event("system", "HyperDive Companion ready in safe Tutor Mode (read-only).")
+
+    def _ensure_perception(self) -> PerceptionEngine:
+        if self._perception is None:
+            self._perception = PerceptionEngine(
+                enable_hud=self._config.enable_hud,
+                enable_killswitch=self._config.enable_killswitch,
+                enable_ocr=True,
+            )
+            if self._perception.killswitch is not None:
+                self._perception.killswitch._mode_toggle_callback = self.toggle_mode
+        return self._perception
+
+    @property
+    def clock(self) -> EpochClock:
+        return self._perception.clock if self._perception is not None else self._fallback_clock
+
+    def _push_event(self, kind: str, message: str, meta: dict[str, Any] | None = None) -> None:
+        with self._event_cond:
+            self._event_seq += 1
+            entry: dict[str, Any] = {
+                "seq": self._event_seq,
+                "ts_ms": int(time.time() * 1000),
+                "kind": kind,
+                "message": message,
+                "epoch": self.clock.current,
+                "mode": self._control_mode.value,
+            }
+            if meta:
+                entry["meta"] = meta
+            self._events.append(entry)
+            self._event_cond.notify_all()
+
+    def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            abort = self.clock.last_abort()
+            return {
+                "version": __version__,
+                "running": self._running,
+                "active_goal": self._active_goal,
+                "control_mode": self._control_mode.value,
+                "epoch": self.clock.current,
+                "last_abort": abort.reason.value if abort is not None else None,
+                "hud_enabled": self._config.enable_hud,
+                "snapshot": dict(self._last_snapshot),
+                "providers": provider_statuses(),
+                "events": list(self._events)[-40:],
+                "mcp_snippets": build_mcp_snippets(self._config.repo_dir),
+            }
+
+    def set_mode(self, mode_str: str) -> dict[str, Any]:
+        target = ControlMode(mode_str.strip().lower())
+        with self._lock:
+            self._control_mode = target
+        if self._perception is not None and self._perception.hud is not None:
+            self._perception.hud.set_boxes(
+                [],
+                banner=f"HyperDive {target.value.upper()} MODE (Ctrl+Shift+A | 2x Esc abort)",
+            )
+        self._push_event(
+            "mode",
+            f"Switched to {target.value.upper()} mode"
+            + (" (read-only highlights)" if target == ControlMode.TUTOR else " (active OS control armed)"),
+        )
+        return {"control_mode": target.value}
+
+    def toggle_mode(self) -> ControlMode:
+        with self._lock:
+            next_mode = (
+                ControlMode.CONTROL if self._control_mode == ControlMode.TUTOR else ControlMode.TUTOR
+            )
+        self.set_mode(next_mode.value)
+        return next_mode
+
+    def stop_active(self) -> dict[str, Any]:
+        evt = self.clock.bump(AbortReason.MANUAL, details="stopped from Companion UI")
+        if self._perception is not None and self._perception.hud is not None:
+            self._perception.hud.clear()
+        self._push_event("abort", f"Stopped active task (epoch -> {evt.epoch}).")
+        return {"epoch": evt.epoch, "stopped": True}
+
+    def clear_hud(self) -> dict[str, Any]:
+        if self._perception is not None and self._perception.hud is not None:
+            self._perception.hud.clear()
+        self._push_event("hud", "Cleared desktop HUD highlights.")
+        return {"cleared": True}
+
+    def refresh_snapshot(self) -> dict[str, Any]:
+        if self._config.lazy_perception and self._perception is None:
+            win = get_foreground_window_info()
+            snap = {
+                "active_window": win.to_dict(),
+                "uia_nodes": 0,
+                "capture_backend": "standby",
+                "uia_ms": 0.0,
+                "capture_ms": 0.0,
+            }
+            with self._lock:
+                self._last_snapshot = snap
+            self._push_event("snapshot", f"Window: {win.title or win.exe or '(desktop)'}")
+            return snap
+
+        perc = self._ensure_perception()
+        step = perc.step(force_full=True, update_hud=False)
+        snap = {
+            "active_window": step.delta.active_window.to_dict(),
+            "uia_nodes": step.uia_node_count,
+            "ocr_nodes": step.ocr_node_count,
+            "capture_backend": step.frame.backend,
+            "uia_ms": round(step.uia_ms, 2),
+            "capture_ms": round(step.capture_ms, 2),
+        }
+        with self._lock:
+            self._last_snapshot = snap
+        self._push_event(
+            "snapshot",
+            f"Captured {step.uia_node_count} UIA nodes ({step.uia_ms:.1f}ms) via {step.frame.backend.upper()} ({step.capture_ms:.1f}ms).",
+            meta=snap,
+        )
+        return snap
+
+    def save_key(self, key: str, value: str) -> dict[str, Any]:
+        env_path = self._config.repo_dir / ".env"
+        save_dotenv_key(env_path, key, value)
+        # Never put the value into the event log!
+        action = "Cleared" if not value.strip() else "Saved"
+        self._push_event("config", f"{action} {key} in local .env.")
+        return {"ok": True, "providers": provider_statuses()}
+
+    def test_mcp_handshake(self) -> dict[str, Any]:
+        """Run an in-process MCP JSON-RPC initialize + tools/list self-check."""
+        from hyperdive.protocol import ActiveWindow, Rect, ScreenDelta
+
+        class _StubPerc:
+            clock = EpochClock(initial=1)
+            hud = None
+            killswitch = None
+
+            class capturer:
+                backend = "winrt"
+
+            class uia:
+                _events = None
+
+            def step(self, **_kw):
+                raise NotImplementedError
+
+        srv = HyperDiveMcpServer(
+            perception=_StubPerc(),  # type: ignore[arg-type]
+            enable_hud=False,
+            enable_killswitch=False,
+        )
+        init_res = srv.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
+        )
+        list_res = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        tools = [t["name"] for t in ((list_res or {}).get("result") or {}).get("tools", [])]
+        ok = bool(init_res and "result" in init_res and len(tools) >= 4)
+        self._push_event(
+            "mcp",
+            f"MCP handshake verified ({len(tools)} tools: {', '.join(tools)}).",
+        )
+        return {"ok": ok, "tools": tools, "serverInfo": (init_res or {}).get("result", {}).get("serverInfo")}
+
+    def start_run(
+        self,
+        *,
+        goal: str,
+        provider: str = "auto",
+        tier: str = "auto",
+        max_turns: int = 8,
+    ) -> dict[str, Any]:
+        clean_goal = goal.strip()
+        if not clean_goal:
+            raise ValueError("Goal cannot be empty.")
+
+        with self._lock:
+            if self._running:
+                raise RuntimeError("A task is already running. Press Stop first.")
+            resolved = resolve_provider(provider)
+            self._running = True
+            self._active_goal = clean_goal
+            mode = self._control_mode
+
+        self._push_event(
+            "run_start",
+            f"Starting task via {resolved.name} ({resolved.fast_model}) in {mode.value.upper()} mode: {clean_goal}",
+        )
+
+        def _worker() -> None:
+            perc = self._ensure_perception()
+            brain = BrainRouter(resolved, epoch_clock=perc.clock)
+            agent = AgentLoop(
+                brain=brain,
+                perception=perc,
+                control_mode=self._control_mode,
+            )
+            try:
+                report = agent.run_goal(
+                    clean_goal,
+                    max_turns=max(1, min(20, int(max_turns))),
+                    tier=tier if tier in ("auto", "fast", "slow") else "auto",  # type: ignore[arg-type]
+                    verbose=False,
+                )
+                for turn in report.turns:
+                    step_summary = ""
+                    if turn.execution is not None:
+                        step_summary = ", ".join(f"{o.op.value}:{o.status}" for o in turn.execution.outcomes)
+                    self._push_event(
+                        "turn",
+                        turn.speech or turn.error or f"Turn {turn.turn}",
+                        meta={
+                            "turn": turn.turn,
+                            "model": turn.model,
+                            "tier": turn.tier_used,
+                            "ttfa_ms": round(turn.ttfa_ms, 1),
+                            "steps": step_summary,
+                            "error": turn.error,
+                        },
+                    )
+                self._push_event(
+                    "run_end",
+                    f"Finished [{report.status}]: {report.final_message}",
+                    meta={"status": report.status},
+                )
+            except Exception as exc:
+                self._push_event("error", f"Run error: {type(exc).__name__}: {exc}")
+            finally:
+                agent.close()
+                with self._lock:
+                    self._running = False
+                    self._active_goal = ""
+
+        self._worker = threading.Thread(target=_worker, name="hyperdive-ui-run", daemon=True)
+        self._worker.start()
+        return {"started": True, "provider": resolved.name, "model": resolved.fast_model}
+
+    def close(self) -> None:
+        if self._perception is not None:
+            self._perception.close()
+            self._perception = None
+
+
+class HyperDiveUiServer:
+    """Hardened 127.0.0.1 HTTP server with Host allow-list, CSRF token, and strict CSP."""
+
+    def __init__(
+        self,
+        controller: HyperDiveUiController,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+    ) -> None:
+        if host != "127.0.0.1":
+            raise ValueError("HyperDive Companion UI may only bind to 127.0.0.1")
+        self.controller = controller
+        self.csrf_token = secrets.token_urlsafe(32)
+        self._httpd = self._build_server(host, port)
+        self.host, self.port = self._httpd.server_address[:2]
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}/"
+
+    def _build_server(self, host: str, port: int) -> ThreadingHTTPServer:
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return  # Keep terminal output quiet and leak-free.
+
+            def _allowed_hosts(self) -> set[str]:
+                p = parent.port
+                return {f"127.0.0.1:{p}", f"localhost:{p}"}
+
+            def _check_host(self) -> bool:
+                host_hdr = (self.headers.get("Host") or "").strip().lower()
+                if host_hdr not in self._allowed_hosts():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host header"})
+                    return False
+                return True
+
+            def _check_csrf_and_origin(self) -> bool:
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if origin:
+                    parsed = urlparse(origin)
+                    if parsed.scheme != "http" or parsed.netloc not in self._allowed_hosts():
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request denied"})
+                        return False
+                token = (self.headers.get("X-HyperDive-Token") or "").strip()
+                if not token or not hmac.compare_digest(token, parent.csrf_token):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid X-HyperDive-Token"})
+                    return False
+                return True
+
+            def _write_security_headers(self, *, no_store: bool = False) -> None:
+                self.send_header("Content-Security-Policy", CSP_HEADER)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+                if no_store:
+                    self.send_header("Cache-Control", "no-store")
+
+            def _send_bytes(
+                self,
+                status: HTTPStatus,
+                body: bytes,
+                content_type: str,
+                *,
+                no_store: bool = False,
+            ) -> None:
+                self.send_response(int(status))
+                self._write_security_headers(no_store=no_store)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                if int(status) >= 400:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self._send_bytes(status, raw, "application/json; charset=utf-8", no_store=True)
+
+            def _read_json_body(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length <= 0 or length > 65_536:
+                    return {}
+                raw = self.rfile.read(length)
+                data = json.loads(raw.decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+
+            def do_GET(self) -> None:  # noqa: N802
+                if not self._check_host():
+                    return
+                path = urlparse(self.path).path
+
+                if path == "/":
+                    html_template = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+                    boot_json = json.dumps(
+                        {
+                            "csrfToken": parent.csrf_token,
+                            "version": __version__,
+                        },
+                        separators=(",", ":"),
+                    ).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+                    rendered = html_template.replace("__HYPERDIVE_BOOT_JSON__", boot_json)
+                    self._send_bytes(
+                        HTTPStatus.OK,
+                        rendered.encode("utf-8"),
+                        "text/html; charset=utf-8",
+                        no_store=True,
+                    )
+                    return
+
+                if path == "/styles.css":
+                    css = (STATIC_DIR / "styles.css").read_bytes()
+                    self._send_bytes(HTTPStatus.OK, css, "text/css; charset=utf-8")
+                    return
+
+                if path == "/app.js":
+                    js = (STATIC_DIR / "app.js").read_bytes()
+                    self._send_bytes(HTTPStatus.OK, js, "application/javascript; charset=utf-8")
+                    return
+
+                if path == "/api/state":
+                    self._send_json(HTTPStatus.OK, parent.controller.get_state())
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if not self._check_host():
+                    return
+                if not self._check_csrf_and_origin():
+                    return
+
+                path = urlparse(self.path).path
+                try:
+                    body = self._read_json_body()
+                    if path == "/api/mode":
+                        res = parent.controller.set_mode(str(body.get("mode", "tutor")))
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/stop":
+                        self._send_json(HTTPStatus.OK, parent.controller.stop_active())
+                        return
+                    if path == "/api/hud/clear":
+                        self._send_json(HTTPStatus.OK, parent.controller.clear_hud())
+                        return
+                    if path == "/api/snapshot":
+                        self._send_json(HTTPStatus.OK, parent.controller.refresh_snapshot())
+                        return
+                    if path == "/api/keys":
+                        res = parent.controller.save_key(
+                            str(body.get("key", "")),
+                            str(body.get("value", "")),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/mcp/test":
+                        self._send_json(HTTPStatus.OK, parent.controller.test_mcp_handshake())
+                        return
+                    if path == "/api/run":
+                        res = parent.controller.start_run(
+                            goal=str(body.get("goal", "")),
+                            provider=str(body.get("provider", "auto")),
+                            tier=str(body.get("tier", "auto")),
+                            max_turns=int(body.get("max_turns", 8)),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"error": f"{type(exc).__name__}: {exc}"},
+                    )
+
+        return ThreadingHTTPServer((host, port), _Handler)
+
+    def start_background(self) -> None:
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name="hyperdive-ui-http", daemon=True)
+        self._thread.start()
+
+    def serve_forever(self) -> None:
+        self._httpd.serve_forever()
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+def open_companion_window(url: str) -> str:
+    """Open the Companion UI in clean Edge --app mode if available, else default browser."""
+    candidates = [
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+    ]
+    for edge in candidates:
+        if edge.is_file():
+            subprocess.Popen(
+                [str(edge), f"--app={url}", "--window-size=980,760"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return "edge-app"
+    webbrowser.open(url)
+    return "browser"
+
+
+def run_ui(
+    *,
+    port: int = 8765,
+    no_open: bool = False,
+    no_hud: bool = False,
+    repo_dir: Path | None = None,
+) -> int:
+    root = repo_dir or Path.cwd()
+    controller = HyperDiveUiController(
+        UiRuntimeConfig(
+            repo_dir=root,
+            enable_hud=not no_hud,
+            enable_killswitch=True,
+            lazy_perception=False,
+        )
+    )
+    server = HyperDiveUiServer(controller, host="127.0.0.1", port=port)
+    print(f"HyperDive Companion UI running at {server.url}")
+    print("Press Ctrl+C here (or double-tap Esc on desktop) to stop.")
+    if not no_open:
+        mode = open_companion_window(server.url)
+        print(f"Opened Companion window via {mode}.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down HyperDive Companion UI...")
+    finally:
+        server.close()
+        controller.close()
+    return 0

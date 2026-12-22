@@ -18,25 +18,28 @@ Windows-first, sub-second, model-agnostic desktop computer-use engine implementi
 - **Hardcoded Client-Side Safety Policy (`src/hyperdive/policy.py`)**: Safe read-only **Tutor Mode** default, plus an unbypassable Win32 `MessageBoxW` (`MB_DEFBUTTON2`, defaulting to **No**) **Confirm Gate** for irreversible keywords (`pay`, `checkout`, `delete`, `send`, `publish`, etc.), password/sensitive fields, banking/password-manager windows, elevated tools, and destructive shell commands.
 - **Native Win32 Hands (`src/hyperdive/input_os.py`)**: Virtual-desktop `SendInput` mouse/Unicode keyboard/hotkey driver (`try/finally` modifier release) + instant `clipboard_set` & `open_app`.
 
+### Desktop Companion UI & ToS-Clean MCP Subscription Server
+- **Desktop Companion UI (`hyperdive ui`, `src/hyperdive/ui_server.py`)**: Hardened `127.0.0.1` HTTP app (Edge `--app` floating window with strict CSP, DNS-rebinding Host check, CSRF token, zero `.innerHTML`, and masked `.env` key editor).
+- **MCP Stdio Server (`hyperdive mcp`, `src/hyperdive/mcp_server.py`)**: Standard JSON-RPC 2.0 MCP server exposing `get_screen_delta`, `highlight`, `act_batch`, `wait_for_change`, `get_status`, and `clear_hud` so your official subscribed tools (**Antigravity, Claude Code, Codex CLI, Gemini CLI**) drive HyperDive cleanly without OAuth scraping or token proxying.
+
 ## Quick Start (Windows PowerShell)
 
 ```powershell
 # 1. Sync Python 3.12 environment
 uv sync --python 3.12 --extra dev
 
-# 2. Run full unit & live Windows integration test suite
-uv run pytest -v
+# 2. Launch the user-friendly Desktop Companion UI (opens floating Edge app window)
+uv run hyperdive ui
 
-# 3. Run Phase 1 & Phase 2 local benchmarks and verifiers
+# 3. Or run as a ToS-clean MCP stdio server for Antigravity / Claude Code / Codex / Gemini CLI
+uv run hyperdive mcp
+
+# 4. Run tests and local latency/safety benchmarks
+uv run pytest -v
 uv run hyperdive verify-all --iterations 40
 uv run hyperdive bench-phase2
 
-# 4. Configure any LLM provider (copy .env.example -> .env and set one key, or run Ollama locally)
-Copy-Item .env.example .env
+# 5. CLI mode (optional)
 uv run hyperdive providers
-
-# 5. Run HyperDive on a desktop task
-#    - Safe Tutor Mode by default (highlights only; press physical Ctrl+Shift+A to toggle Control Mode)
-#    - Pass --control to start in active Control Mode (double-tap Esc or move mouse >35px to abort)
 uv run hyperdive run "Open Notepad and type Hello HyperDive" --provider auto
 ```

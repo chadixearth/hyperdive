@@ -16,7 +16,9 @@ from hyperdive.bench import (
 )
 from hyperdive.brain import BrainRouter
 from hyperdive.config import provider_statuses, resolve_provider
+from hyperdive.mcp_server import HyperDiveMcpServer
 from hyperdive.protocol import ControlMode
+from hyperdive.ui_server import run_ui
 
 
 def _print_bench_table(report) -> None:
@@ -100,6 +102,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Start in active Control Mode instead of safe read-only Tutor Mode",
     )
     p_run.add_argument("--no-hud", action="store_true")
+
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="Run ToS-compliant JSON-RPC 2.0 MCP stdio server for Antigravity/Claude Code/Codex/Gemini CLI",
+    )
+    p_mcp.add_argument(
+        "--control",
+        action="store_true",
+        help="Start MCP server in Control Mode (default is safe read-only Tutor Mode)",
+    )
+    p_mcp.add_argument("--no-hud", action="store_true")
+
+    p_ui = sub.add_parser("ui", help="Launch the minimalist Desktop Companion UI")
+    p_ui.add_argument("--port", type=int, default=8765)
+    p_ui.add_argument("--no-open", action="store_true", help="Start HTTP server without opening window")
+    p_ui.add_argument("--no-hud", action="store_true", help="Run UI without desktop overlay HUD")
 
     args = parser.parse_args(argv)
 
@@ -272,6 +290,22 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             agent.close()
             perception.close()
+
+    if args.command == "mcp":
+        mode = ControlMode.CONTROL if args.control else ControlMode.TUTOR
+        server = HyperDiveMcpServer(
+            control_mode=mode,
+            enable_hud=not args.no_hud,
+            enable_killswitch=True,
+        )
+        try:
+            server.serve_stdio()
+        finally:
+            server.close()
+        return 0
+
+    if args.command == "ui":
+        return run_ui(port=args.port, no_open=args.no_open, no_hud=args.no_hud)
 
     return 2
 
