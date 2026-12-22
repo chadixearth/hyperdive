@@ -267,7 +267,13 @@ class KillSwitchStateMachine:
         is_injected: bool,
         now_ns: int | None = None,
     ) -> AbortEvent | None:
-        if is_injected or not self._armed:
+        if not self._armed:
+            return None
+
+        if is_injected:
+            # Keep anchor synchronized with HyperDive's own SendInput moves so a 1px touchpad
+            # jitter after a legitimate agent click does not measure distance from the old position.
+            self._anchor_pos = (x, y)
             return None
 
         if self._anchor_pos is None:

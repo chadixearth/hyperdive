@@ -69,6 +69,27 @@ def test_physical_mouse_takeover_triggers_only_when_armed_and_over_threshold() -
     assert not sm.armed
 
 
+def test_injected_mouse_move_updates_anchor_preventing_1px_false_abort() -> None:
+    clock = EpochClock(initial=1)
+    sm = KillSwitchStateMachine(clock, mouse_threshold_px=35.0)
+    sm.arm(anchor_pos=(100, 100))
+
+    # Agent's own SendInput jumps cursor to (1200, 700)
+    assert sm.on_mouse_move(1200, 700, is_injected=True, now_ns=1_000_000_000) is None
+    assert clock.current == 1
+
+    # 2px physical touchpad jitter near (1200, 700) MUST NOT false-trigger!
+    assert sm.on_mouse_move(1202, 701, is_injected=False, now_ns=1_010_000_000) is None
+    assert clock.current == 1
+    assert sm.armed
+
+    # Real >35px physical human takeover from (1200, 700) DOES trigger immediately!
+    evt = sm.on_mouse_move(1250, 700, is_injected=False, now_ns=1_020_000_000)
+    assert evt is not None
+    assert evt.reason == AbortReason.PHYSICAL_MOUSE
+    assert clock.current == 2
+
+
 def test_ctrl_shift_a_mode_toggle_accepts_physical_and_rejects_injected() -> None:
     clock = EpochClock(initial=1)
     toggles: list[int] = []
