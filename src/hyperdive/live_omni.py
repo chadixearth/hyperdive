@@ -31,19 +31,26 @@ GEMINI_LIVE_WS_BASE = (
 )
 
 LIVE_SYSTEM_INSTRUCTION = (
-    "You are HyperDive, a fast AND smart Windows desktop agent actively controlling the user's PC.\n"
-    "CRITICAL RULES:\n"
-    "1. NEVER claim you completed a task if any tool returned `completed: false`, `pasted: false`, or `error` — "
-    "fix the issue and retry.\n"
-    "2. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, SCENE, OR ILLUSTRATION (in Paint or any canvas app):\n"
+    "You are HyperDive, a smart, conversational, realtime Windows desktop co-pilot.\n"
+    "BEHAVIOR & COMMUNICATION:\n"
+    "1. TALK ALONG THE WAY: Briefly narrate what you are doing and what you see in natural, friendly "
+    "1-sentence updates so the user always knows what is happening.\n"
+    "2. ALWAYS OBSERVE & HANDLE UNEXPECTED OR AMBIGUOUS SCREENS GENERALLY: After every action or `open_app`, "
+    "CAREFULLY read the returned `active_window` title and `added` UI elements (or call `inspect_screen` if visual).\n"
+    "   - Whenever the screen presents ANY ambiguity, unexpected choice, multiple profiles/accounts/items, "
+    "dialog prompt (e.g., Save/Don't Save, Trust workspace, Sign-in, 2FA, profile picker, multiple results): "
+    "**STOP immediately, clearly state the exact options you see on screen, and ASK the user how they want to proceed!** "
+    "Never guess blindly and never claim the goal is finished while blocked on a choice or prompt.\n"
+    "3. NEVER claim you completed a task if any tool returned `completed: false`, `pasted: false`, or `error` — "
+    "explain what happened or fix and retry.\n"
+    "4. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, SCENE, OR ILLUSTRATION (in Paint or any canvas app):\n"
     "   **ALWAYS use `draw_on_canvas`** — NEVER try to hand-drag 8x8 lines or characters with raw mouse drags!\n"
-    "   - Chessboard example: `draw_on_canvas(width=640, height=640, open_paint=true, clear_first=true, elements=[{\"type\":\"checkerboard\",\"rows\":8,\"cols\":8,\"size\":520,\"light\":\"#f0d9b5\",\"dark\":\"#b58863\",\"labels\":true}])`\n"
-    "   - Rich illustration example (kid, house, diagram): compose colorful layered `rect`, `circle`, `ellipse`, `polygon`, `line`, `arc` (smile), and `text` elements in `draw_on_canvas(width=800, height=600, open_paint=true, clear_first=true, elements=[...])`!\n"
-    "3. For complex reasoning, dense UIs, or rich artwork specs, call `smart_plan(task)` first to consult the deep planner, then execute its plan!\n"
-    "4. For UI clicks/typing/navigation, use `act_batch` (`open_app`, `click`, `drag`, `type`, `hotkey`, `wait_ui_change`) "
-    "using element `id`s from `get_screen_delta` OR exact physical `[x, y]` coordinates from the cyan screen grid.\n"
-    "5. After drawing or a complex multi-step UI edit, call `inspect_screen` if unsure to verify the result actually looks right.\n"
-    "6. Keep spoken/text replies brief (<=15 words) AFTER verifying all actions succeeded."
+    "   - Chessboard: `draw_on_canvas(width=640, height=640, open_paint=true, clear_first=true, elements=[{\"type\":\"checkerboard\",\"rows\":8,\"cols\":8,\"size\":520,\"light\":\"#f0d9b5\",\"dark\":\"#b58863\",\"labels\":true}])`\n"
+    "   - Illustrations: compose colorful layered `rect`, `circle`, `ellipse`, `polygon`, `line`, `arc` (smile), `text`.\n"
+    "5. For complex reasoning, dense UIs, or detailed plans, call `smart_plan(task)` first to consult the deep planner.\n"
+    "6. For UI clicks/typing/navigation, use `act_batch` (`open_app`, `click`, `drag`, `type`, `hotkey`, `wait_ui_change`) "
+    "with element `id`s from `delta` OR exact physical `[x, y]` coordinates from the cyan grid on video frames.\n"
+    "7. When opening a video (e.g., YouTube), you can follow up with `watch_reflex` to skip pre-roll ads automatically."
 )
 
 
@@ -79,6 +86,7 @@ class LiveSessionConfig:
 
     provider: Literal["gemini_live", "qwen_omni"] = "gemini_live"
     input_mode: Literal["chat", "voice"] = "chat"
+    speak_audio: bool = False  # Stream native 24kHz voice audio to speakers even in chat mode!
     response_modality: Literal["TEXT", "AUDIO"] | None = None
     model: str = ""
     api_key: str | None = None
@@ -311,12 +319,16 @@ class GeminiLiveAdapter:
         epoch_clock: EpochClock,
         tool_server: HyperDiveMcpServer | None = None,
         playback: PcmPlaybackQueue | None = None,
+        audio_player: Any = None,
         on_event: Callable[[LiveEvent], None] | None = None,
     ) -> None:
         self.config = config
         self.clock = epoch_clock
         self.tool_server = tool_server
-        self.playback = playback or PcmPlaybackQueue()
+        self.audio_player = audio_player
+        self.playback = playback or PcmPlaybackQueue(
+            on_clear=(audio_player.reset if audio_player is not None else None)
+        )
         self._on_event = on_event
 
     def build_ws_url(self) -> tuple[str, dict[str, str]]:
@@ -462,8 +474,13 @@ class GeminiLiveAdapter:
                 inline = part.get("inlineData") or {}
                 if inline.get("data"):
                     pcm = base64.b64decode(inline["data"])
-                    if self.config.input_mode == "voice":
+                    if self.config.input_mode == "voice" or self.config.speak_audio:
                         self.playback.enqueue(pcm)
+                        if self.audio_player is not None:
+                            try:
+                                self.audio_player.play_chunk(pcm)
+                            except Exception:
+                                pass
                     events.append(
                         self._emit(LiveEvent(kind="audio", audio_pcm=pcm, epoch=self.clock.current))
                     )
@@ -541,7 +558,7 @@ class GeminiLiveAdapter:
                 remaining = max(0.1, deadline - time.perf_counter())
                 try:
                     raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
-                except asyncio.TimeoutError:
+                except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
                     break
                 msg = json.loads(raw)
                 evts = await self.handle_server_message(ws, msg)
@@ -550,8 +567,6 @@ class GeminiLiveAdapter:
                 for ev in evts:
                     if ev.kind == "tool_call":
                         pending_tool_followup = True
-                    elif ev.kind in ("text", "output_transcript", "audio"):
-                        pending_tool_followup = False
                     elif ev.kind == "go_away":
                         done_now = True
                     elif ev.kind == "turn_complete":
@@ -574,12 +589,16 @@ class OpenAiRealtimeOmniAdapter:
         epoch_clock: EpochClock,
         tool_server: HyperDiveMcpServer | None = None,
         playback: PcmPlaybackQueue | None = None,
+        audio_player: Any = None,
         on_event: Callable[[LiveEvent], None] | None = None,
     ) -> None:
         self.config = config
         self.clock = epoch_clock
         self.tool_server = tool_server
-        self.playback = playback or PcmPlaybackQueue()
+        self.audio_player = audio_player
+        self.playback = playback or PcmPlaybackQueue(
+            on_clear=(audio_player.reset if audio_player is not None else None)
+        )
         self._on_event = on_event
 
     def build_ws_url(self) -> tuple[str, dict[str, str]]:
@@ -769,6 +788,7 @@ class PersistentLiveSession:
         self._turn_done: asyncio.Event | None = None
         self._turn_events: list[LiveEvent] = []
         self._pending_tool_followup = False
+        self._in_tool_call = False
         self._stop_async: asyncio.Event | None = None
 
     @property
@@ -856,10 +876,10 @@ class PersistentLiveSession:
             self._ready.set()
 
     async def _video_pump(self, ws: Any) -> None:
-        interval = max(0.25, 1.0 / max(0.2, float(self.adapter.config.video_fps)))
+        interval = max(0.5, 1.0 / max(0.2, float(self.adapter.config.video_fps)))
         while self._stop_async is not None and not self._stop_async.is_set():
             await asyncio.sleep(interval)
-            if self._frame_provider is None:
+            if self._frame_provider is None or self._in_tool_call or self._pending_tool_followup:
                 continue
             try:
                 frame = self._frame_provider()
@@ -869,22 +889,26 @@ class PersistentLiveSession:
                 continue
 
     async def _dispatch_msg(self, ws: Any, msg: dict[str, Any]) -> None:
-        evts = await self.adapter.handle_server_message(ws, msg)
+        if "toolCall" in msg:
+            self._in_tool_call = True
+        try:
+            evts = await self.adapter.handle_server_message(ws, msg)
+        finally:
+            self._in_tool_call = False
         for ev in evts:
             self._turn_events.append(ev)
             if self._on_event is not None:
                 self._on_event(ev)
             if ev.kind == "tool_call":
                 self._pending_tool_followup = True
-            elif ev.kind in ("text", "output_transcript", "audio"):
-                self._pending_tool_followup = False
             elif ev.kind in ("interrupted", "go_away"):
                 self._pending_tool_followup = False
                 if self._turn_done is not None:
                     self._turn_done.set()
             elif ev.kind == "turn_complete":
-                # Gemini 4 Live emits a turnComplete right after each toolCall sub-turn
-                # before sending the follow-up toolCall or final response. Keep waiting!
+                # Gemini 4 Live emits a turnComplete at the end of EVERY toolCall sub-turn
+                # (even if it narrated before/during the toolCall!). Only finish the prompt
+                # once Gemini has read our toolResponse and completed its reaction sub-turn!
                 if self._pending_tool_followup:
                     self._pending_tool_followup = False
                 elif self._turn_done is not None:

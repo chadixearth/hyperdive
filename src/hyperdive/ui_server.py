@@ -42,7 +42,7 @@ from hyperdive.protocol import AbortReason, ControlMode, EpochClock
 from hyperdive.recorder import MacroRecorder
 from hyperdive.reflex import ReflexConfig, ReflexEngine, ReflexGuard
 from hyperdive.spotlight import SpotlightBar
-from hyperdive.voice import FullDuplexVoiceController
+from hyperdive.voice import FullDuplexVoiceController, WinMmPcmPlayer
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 
@@ -245,7 +245,7 @@ class HyperDiveUiController:
         self._config = config
         self._lock = threading.Lock()
         self._control_mode = ControlMode.TUTOR
-        self._input_mode = "chat"  # "chat" (text only, no mic) | "voice" (full-duplex voice + chat)
+        self._input_mode = "chat_speak"  # "chat_speak" (type + AI talks back!) | "chat" (silent) | "voice"
         self._running = False
         self._active_goal = ""
         self._worker: threading.Thread | None = None
@@ -262,6 +262,7 @@ class HyperDiveUiController:
         self._reflex_guard: ReflexGuard | None = None
         self._reflex_cfg = ReflexConfig(skip_ads=True, dismiss_modals=True, dismiss_cookies=False)
         self._live_session: PersistentLiveSession | None = None
+        self._live_audio_player: WinMmPcmPlayer | None = None
         self._live_provider_key: str = ""
         self._pip: PipDesktopSession | None = None
         self._last_snapshot: dict[str, Any] = {
@@ -385,16 +386,16 @@ class HyperDiveUiController:
 
     def set_input_mode(self, mode_str: str) -> dict[str, Any]:
         clean = mode_str.strip().lower()
-        if clean not in ("chat", "voice"):
-            raise ValueError("input_mode must be 'chat' or 'voice'")
+        if clean not in ("chat", "chat_speak", "voice"):
+            raise ValueError("input_mode must be 'chat_speak', 'chat', or 'voice'")
         with self._lock:
             self._input_mode = clean
-        self._push_event(
-            "mode",
-            "Interaction mode set to TEXT CHAT (no microphone required)."
-            if clean == "chat"
-            else "Interaction mode set to FULL-DUPLEX VOICE + CHAT.",
-        )
+        msg_map = {
+            "chat_speak": "Interaction mode: TEXT CHAT + SPOKEN AI VOICE (talks along the way).",
+            "chat": "Interaction mode: SILENT TEXT CHAT (no mic, no speaker).",
+            "voice": "Interaction mode: FULL-DUPLEX VOICE + CHAT.",
+        }
+        self._push_event("mode", msg_map[clean])
         return {"input_mode": clean}
 
     def start_pip(self, app: str = "notepad.exe") -> dict[str, Any]:
@@ -674,7 +675,7 @@ class HyperDiveUiController:
         if not clean_goal:
             raise ValueError("Goal cannot be empty.")
 
-        if input_mode in ("chat", "voice"):
+        if input_mode in ("chat", "chat_speak", "voice"):
             with self._lock:
                 self._input_mode = input_mode
 
@@ -772,29 +773,80 @@ class HyperDiveUiController:
         # Live-verified on gemini-4-live: MINIMAL is reliable + sub-400ms with tools (LOW/MEDIUM trigger
         # server-side errors on tool calls); deep reasoning routes through the `smart_plan` tool.
         thinking_lvl = "MINIMAL"
+        speak_out = cur_input_mode in ("chat_speak", "voice")
         cfg = LiveSessionConfig(
             provider="gemini_live" if provider == "gemini_live" else "qwen_omni",
             input_mode="voice" if cur_input_mode == "voice" else "chat",
+            speak_audio=speak_out,
             api_key=api_key,
             ws_url=ws_url or None,
             voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
             thinking_level=thinking_lvl,  # type: ignore[arg-type]
         )
-        session_key = f"{cfg.provider}:{cfg.input_mode}:{cfg.resolved_model()}:{thinking_lvl}:{cur_ctrl_mode.value}"
+        session_key = f"{cfg.provider}:{cur_input_mode}:{cfg.resolved_model()}:{thinking_lvl}:{cur_ctrl_mode.value}"
         reused = bool(self._live_session and self._live_session.connected and self._live_provider_key == session_key)
         self._push_event(
             "run_start",
             f"{'Reusing warm' if reused else 'Opening persistent'} Live Omni WS "
-            f"({cfg.provider} | {cfg.input_mode.upper()}): {goal}",
+            f"({cfg.provider} | {'VOICE OUT' if speak_out else 'SILENT'}): {goal}",
         )
 
         def _live_worker() -> None:
             hidden_hwnds = _minimize_companion_windows()
             perc = self._ensure_perception()
+            live_stream_buf: list[str] = []
+            had_tool_error = False
+
+            def _on_live_event(ev) -> None:
+                nonlocal had_tool_error
+                if ev.kind in ("text", "output_transcript") and ev.text:
+                    live_stream_buf.append(ev.text)
+                    caption = "".join(live_stream_buf).strip()
+                    if perc.hud is not None and caption:
+                        perc.hud.set_boxes([], banner=f"HyperDive: {caption[-110:]}")
+                elif ev.kind == "tool_call":
+                    res = ev.tool_result or {}
+                    if res.get("error") or (ev.tool_name == "act_batch" and res.get("completed") is False):
+                        had_tool_error = True
+                    delta = res.get("delta") if isinstance(res.get("delta"), dict) else None
+                    if delta is not None:
+                        tm = res.get("timings_ms") or {}
+                        with self._lock:
+                            self._last_snapshot = {
+                                "active_window": delta.get("active_window") or {},
+                                "uia_nodes": len(delta.get("added") or []),
+                                "capture_backend": perc.capturer.backend,
+                                "uia_ms": float(tm.get("uia", 0.0)),
+                                "capture_ms": float(tm.get("capture", 0.0)),
+                            }
+                    summary = (
+                        f"Live tool {ev.tool_name}: "
+                        f"{', '.join(o.get('detail', o.get('op', '')) for o in (res.get('outcomes') or [])[:5]) or res.get('halted_reason') or res.get('error') or json.dumps(res)[:100]}"
+                    )
+                    if perc.hud is not None:
+                        perc.hud.set_boxes([], banner=f"HyperDive · {summary[:100]}")
+                    self._push_event(
+                        "error" if (res.get("error") or res.get("completed") is False) else "turn",
+                        summary,
+                        meta={"steps": json.dumps(res)[:140]},
+                    )
+
+            def _changed_frame_provider():
+                try:
+                    fr = perc.capturer.grab(force_fresh=False)
+                    return fr.bgra if fr.changed else None
+                except Exception:
+                    return None
+
             try:
                 if self._live_session is None or not self._live_session.connected or self._live_provider_key != session_key:
                     if self._live_session is not None:
                         self._live_session.close()
+                    if speak_out and self._live_audio_player is None:
+                        try:
+                            self._live_audio_player = WinMmPcmPlayer()
+                        except Exception:
+                            self._live_audio_player = None
                     tool_srv = HyperDiveMcpServer(
                         perception=perc,
                         control_mode=cur_ctrl_mode,
@@ -803,43 +855,30 @@ class HyperDiveUiController:
                         memory=self._memory,
                     )
                     adapter = (
-                        GeminiLiveAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
+                        GeminiLiveAdapter(
+                            cfg,
+                            epoch_clock=perc.clock,
+                            tool_server=tool_srv,
+                            audio_player=self._live_audio_player if speak_out else None,
+                        )
                         if cfg.provider == "gemini_live"
                         else OpenAiRealtimeOmniAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
                     )
-                    self._live_session = PersistentLiveSession(adapter)
+                    self._live_session = PersistentLiveSession(
+                        adapter,
+                        frame_provider=_changed_frame_provider,
+                    )
                     self._live_session.start(timeout_s=10.0)
                     self._live_provider_key = session_key
+
+                # Attach this turn's real-time streaming callback (HUD subtitles + live SSE!).
+                self._live_session._on_event = _on_live_event
+                if perc.hud is not None:
+                    perc.hud.set_boxes([], banner=f"HyperDive: Working on '{goal[:60]}'...")
 
                 frame = perc.capturer.grab(force_fresh=True).bgra
                 events = self._live_session.send_prompt(goal, frame_bgra=frame, timeout_s=35.0)
                 text_out = "".join(e.text for e in events if e.kind in ("text", "output_transcript"))
-                had_tool_error = False
-                for ev in events:
-                    if ev.kind == "tool_call":
-                        res = ev.tool_result or {}
-                        if res.get("error") or (ev.tool_name == "act_batch" and res.get("completed") is False):
-                            had_tool_error = True
-                        if ev.tool_name == "get_screen_delta" and isinstance(res.get("delta"), dict):
-                            delta = res["delta"]
-                            tm = res.get("timings_ms") or {}
-                            with self._lock:
-                                self._last_snapshot = {
-                                    "active_window": delta.get("active_window") or {},
-                                    "uia_nodes": len(delta.get("added") or []),
-                                    "capture_backend": perc.capturer.backend,
-                                    "uia_ms": float(tm.get("uia", 0.0)),
-                                    "capture_ms": float(tm.get("capture", 0.0)),
-                                }
-                        summary = (
-                            f"Live tool {ev.tool_name}: "
-                            f"{', '.join(o.get('detail', o.get('op', '')) for o in (res.get('outcomes') or [])[:5]) or res.get('halted_reason') or res.get('error') or json.dumps(res)[:100]}"
-                        )
-                        self._push_event(
-                            "error" if (res.get("error") or res.get("completed") is False) else "turn",
-                            summary,
-                            meta={"steps": json.dumps(res)[:140]},
-                        )
                 end_msg = text_out.strip() or "Live turn complete."
                 if had_tool_error:
                     end_msg = f"[Check tool error above] {end_msg}"
@@ -870,6 +909,9 @@ class HyperDiveUiController:
         if self._live_session is not None:
             self._live_session.close()
             self._live_session = None
+        if self._live_audio_player is not None:
+            self._live_audio_player.close()
+            self._live_audio_player = None
         self._memory.close()
         if self._perception is not None:
             self._perception.close()
@@ -960,9 +1002,6 @@ class HyperDiveUiServer:
                 self._write_security_headers(no_store=no_store)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                if int(status) >= 400:
-                    self.send_header("Connection", "close")
-                    self.close_connection = True
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -1061,6 +1100,7 @@ class HyperDiveUiServer:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
             def do_POST(self) -> None:  # noqa: N802
+                self._body_drained = False
                 if not self._check_host():
                     return
                 if not self._check_csrf_and_origin():

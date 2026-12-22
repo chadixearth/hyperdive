@@ -531,8 +531,19 @@ class HyperDiveMcpServer:
                     for o in res.outcomes
                 ],
             }
-            if bool(args.get("return_delta", False)):
-                step = self.perception.step(force_full=False, update_hud=False)
+            has_open_app = any(s.op.value == "open_app" for s in batch.actions)
+            if has_open_app and res.completed and self.control_mode == ControlMode.CONTROL:
+                # Wait briefly for the launched app (e.g., Chrome profile picker or Paint) to appear & paint UIA!
+                settle_deadline = time.perf_counter() + 1.1
+                while time.perf_counter() < settle_deadline:
+                    cur = self._get_active_window()
+                    if cur.hwnd and cur.hwnd != start_hwnd:
+                        time.sleep(0.35)
+                        break
+                    time.sleep(0.06)
+
+            if bool(args.get("return_delta", False)) or (has_open_app and res.completed):
+                step = self.perception.step(force_full=has_open_app, update_hud=False)
                 out["delta"] = step.delta.to_dict()
                 out["node_hashes"] = self._refresh_node_map(step.delta)
             return out
