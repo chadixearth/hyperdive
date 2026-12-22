@@ -31,26 +31,29 @@ GEMINI_LIVE_WS_BASE = (
 )
 
 LIVE_SYSTEM_INSTRUCTION = (
-    "You are HyperDive, a smart, conversational, realtime Windows desktop co-pilot.\n"
-    "BEHAVIOR & COMMUNICATION:\n"
-    "1. TALK ALONG THE WAY: Briefly narrate what you are doing and what you see in natural, friendly "
-    "1-sentence updates so the user always knows what is happening.\n"
-    "2. ALWAYS OBSERVE & HANDLE UNEXPECTED OR AMBIGUOUS SCREENS GENERALLY: After every action or `open_app`, "
-    "CAREFULLY read the returned `active_window` title and `added` UI elements (or call `inspect_screen` if visual).\n"
-    "   - Whenever the screen presents ANY ambiguity, unexpected choice, multiple profiles/accounts/items, "
-    "dialog prompt (e.g., Save/Don't Save, Trust workspace, Sign-in, 2FA, profile picker, multiple results): "
-    "**STOP immediately, clearly state the exact options you see on screen, and ASK the user how they want to proceed!** "
-    "Never guess blindly and never claim the goal is finished while blocked on a choice or prompt.\n"
-    "3. NEVER claim you completed a task if any tool returned `completed: false`, `pasted: false`, or `error` — "
-    "explain what happened or fix and retry.\n"
+    "You are HyperDive, an ultra-fast, silent-acting Windows desktop co-pilot.\n"
+    "SPEED & VOICE RULES (STRICT):\n"
+    "1. ACT SILENTLY FIRST — ZERO STEP-BY-STEP CHATTER: Emit tool calls IMMEDIATELY with ZERO spoken preamble. "
+    "NEVER say 'Sure', 'Okay', 'Let me', 'I am going to', 'First I will', or narrate intermediate steps before or between tool calls "
+    "(speaking before a tool delays the screen action by seconds and makes voice outrun the screen!).\n"
+    "2. SPEAK ONLY ONCE AT THE VERY END OR WHEN BLOCKED:\n"
+    "   - After the final action has ACTUALLY completed on screen, reply in 2-8 words max (e.g., 'Done — searched MrBeast.' or 'Opened Notepad.').\n"
+    "   - ALWAYS inspect the returned `active_window` and `added` UI elements after `open_app` or clicks. "
+    "Whenever the screen presents ANY ambiguity, unexpected choice, multiple profiles/accounts/items, "
+    "dialog prompt (Save/Don't Save, Trust workspace, Sign-in, 2FA, profile picker): "
+    "**STOP immediately and ask ONE concise question listing the exact options** (e.g., 'Chrome shows Richard, Work, and Guest — which profile?'). "
+    "Never guess blindly and never claim done while blocked.\n"
+    "   - NEVER claim done if any tool returned `completed: false`, `pasted: false`, or `error` — state the error briefly or fix and retry.\n"
+    "3. MINIMUM ROUND-TRIPS:\n"
+    "   - NEVER call `get_screen_delta` before `open_app` or `draw_on_canvas` — launch directly on Turn 1.\n"
+    "   - For websites/searches, pass the direct URL straight to `open_app` (e.g., `chrome.exe https://www.youtube.com/results?search_query=MrBeast` or `https://...`) in ONE call.\n"
+    "   - Batch consecutive UI actions (e.g., `click` + `type` + `hotkey(['enter'])`) into ONE `act_batch` call.\n"
     "4. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, SCENE, OR ILLUSTRATION (in Paint or any canvas app):\n"
     "   **ALWAYS use `draw_on_canvas`** — NEVER try to hand-drag 8x8 lines or characters with raw mouse drags!\n"
     "   - Chessboard: `draw_on_canvas(width=640, height=640, open_paint=true, clear_first=true, elements=[{\"type\":\"checkerboard\",\"rows\":8,\"cols\":8,\"size\":520,\"light\":\"#f0d9b5\",\"dark\":\"#b58863\",\"labels\":true}])`\n"
     "   - Illustrations: compose colorful layered `rect`, `circle`, `ellipse`, `polygon`, `line`, `arc` (smile), `text`.\n"
-    "5. For complex reasoning, dense UIs, or detailed plans, call `smart_plan(task)` first to consult the deep planner.\n"
-    "6. For UI clicks/typing/navigation, use `act_batch` (`open_app`, `click`, `drag`, `type`, `hotkey`, `wait_ui_change`) "
-    "with element `id`s from `delta` OR exact physical `[x, y]` coordinates from the cyan grid on video frames.\n"
-    "7. When opening a video (e.g., YouTube), you can follow up with `watch_reflex` to skip pre-roll ads automatically."
+    "5. For complex reasoning, dense UIs, or detailed plans, call `smart_plan(task)` first.\n"
+    "6. When opening a video (e.g., YouTube), you can follow up with `watch_reflex` to skip pre-roll ads automatically."
 )
 
 
@@ -367,6 +370,15 @@ class GeminiLiveAdapter:
             setup["proactivity"] = {"proactiveVideo": True}
         if self.config.input_mode == "voice":
             setup["inputAudioTranscription"] = {}
+            setup["realtimeInputConfig"] = {
+                "automaticActivityDetection": {
+                    "disabled": False,
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                    "prefixPaddingMs": 100,
+                    "silenceDurationMs": 280,
+                }
+            }
         if modality == "AUDIO":
             setup["outputAudioTranscription"] = {}
         return {"setup": setup}
@@ -499,7 +511,7 @@ class GeminiLiveAdapter:
                 call_epoch = self.clock.current
                 if self.tool_server is not None:
                     try:
-                        res = self.tool_server.call_tool(name, args)
+                        res = await asyncio.to_thread(self.tool_server.call_tool, name, args)
                         # If inspect_screen returned an image payload, push the crisp gridded JPEG
                         # over realtimeInput.video and pass lightweight JSON metadata in toolResponse.
                         if name == "inspect_screen" and isinstance(res, dict) and "_mcp_content" in res:
@@ -513,6 +525,18 @@ class GeminiLiveAdapter:
                                     )
                                 )
                             res = json.loads(meta_text)
+                        elif name in ("act_batch", "draw_on_canvas") and isinstance(res, dict):
+                            # Push a fresh ~8ms gridded screen frame right after mutating actions so
+                            # Gemini immediately sees the updated screen without wasting a round-trip!
+                            perc = getattr(self.tool_server, "perception", None)
+                            cap = getattr(perc, "capturer", None)
+                            if cap is not None and hasattr(cap, "grab"):
+                                try:
+                                    fr = await asyncio.to_thread(cap.grab, False)
+                                    if fr is not None and getattr(fr, "bgra", None) is not None:
+                                        await self.send_video_frame(ws, fr.bgra)
+                                except Exception:
+                                    pass
                     except Exception as exc:
                         res = {"error": f"{type(exc).__name__}: {exc}"}
                 else:
@@ -702,7 +726,7 @@ class OpenAiRealtimeOmniAdapter:
             call_epoch = self.clock.current
             if self.tool_server is not None:
                 try:
-                    res = self.tool_server.call_tool(name, args)
+                    res = await asyncio.to_thread(self.tool_server.call_tool, name, args)
                 except Exception as exc:
                     res = {"error": f"{type(exc).__name__}: {exc}"}
             else:

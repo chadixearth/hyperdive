@@ -331,6 +331,9 @@ def test_persistent_live_session_streams_16khz_pcm_audio_and_audio_end() -> None
         setup = json.loads(await ws.recv())
         assert "setup" in setup
         assert "inputAudioTranscription" in setup["setup"]
+        vad_cfg = (setup["setup"].get("realtimeInputConfig") or {}).get("automaticActivityDetection") or {}
+        assert vad_cfg.get("endOfSpeechSensitivity") == "END_SENSITIVITY_HIGH"
+        assert vad_cfg.get("silenceDurationMs") == 280
         await ws.send(json.dumps({"setupComplete": {}}))
         async for raw in ws:
             msg = json.loads(raw)

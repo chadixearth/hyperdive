@@ -9,6 +9,7 @@ from hyperdive.input_os import (
     Win32InputDriver,
     normalize_virtual_coords,
     resolve_vk,
+    split_open_app_target,
 )
 
 
@@ -51,3 +52,22 @@ def test_hotkey_releases_modifiers_in_reverse_order() -> None:
         (0x10, KEYEVENTF_KEYUP),
         (0x11, KEYEVENTF_KEYUP),
     ]
+
+
+def test_split_open_app_target_handles_exe_with_url_and_uris() -> None:
+    assert split_open_app_target("notepad.exe") == ("notepad.exe", None)
+    assert split_open_app_target("https://www.youtube.com/results?search_query=MrBeast") == (
+        "https://www.youtube.com/results?search_query=MrBeast",
+        None,
+    )
+    assert split_open_app_target("chrome.exe youtube.com/results?search_query=MrBeast") == (
+        "chrome.exe",
+        "https://youtube.com/results?search_query=MrBeast",
+    )
+    assert split_open_app_target("chrome.exe https://example.com --new-window") == (
+        "chrome.exe",
+        "https://example.com --new-window",
+    )
+    assert split_open_app_target("youtube.com/watch?v=123") == ("https://youtube.com/watch?v=123", None)
+    with pytest.raises(ValueError):
+        split_open_app_target("   ")

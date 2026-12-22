@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from pathlib import Path
+import re
+import shlex
 import time
 from typing import Final, Literal, Protocol, Sequence
 
@@ -411,8 +414,73 @@ class Win32InputDriver:
             self._u32.CloseClipboard()
 
     def open_app(self, app: str) -> None:
-        if not app:
-            raise ValueError("open_app requires a non-empty executable or URI")
-        res = int(self._shell32.ShellExecuteW(0, "open", app, None, None, SW_SHOWNORMAL))
+        target, params = split_open_app_target(app)
+        res = int(self._shell32.ShellExecuteW(0, "open", target, params, None, SW_SHOWNORMAL))
         if res <= 32:
-            raise OSError(f"ShellExecuteW('open', {app!r}) failed with code {res}")
+            raise OSError(f"ShellExecuteW('open', {target!r}, {params!r}) failed with code {res}")
+
+
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+_BARE_WEB_URL_RE = re.compile(r"^(?:www\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/[^\s]*)?$")
+_LOCAL_EXTS: Final[frozenset[str]] = frozenset(
+    {
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".com",
+        ".lnk",
+        ".msc",
+        ".txt",
+        ".md",
+        ".pdf",
+        ".png",
+        ".jpg",
+        ".py",
+        ".json",
+        ".docx",
+        ".xlsx",
+    }
+)
+
+
+def split_open_app_target(app: str) -> tuple[str, str | None]:
+    """Split an open_app target into (lpFile, lpParameters) for Windows ShellExecuteW.
+
+    Supports bare executables ('notepad.exe'), URIs ('https://youtube.com'), paths with spaces
+    ('C:\\Program Files\\...\\app.exe'), AND exe+URL combos ('chrome.exe youtube.com/results?...').
+    """
+    clean = app.strip()
+    if not clean:
+        raise ValueError("open_app requires a non-empty executable or URI")
+    if _URI_SCHEME_RE.match(clean) or clean.lower().startswith(("mailto:", "ms-settings:")):
+        return clean, None
+    if Path(clean).exists():
+        return clean, None
+    if " " in clean:
+        try:
+            parts = shlex.split(clean, posix=False)
+        except ValueError:
+            parts = clean.split()
+        if len(parts) >= 2:
+            exe = parts[0].strip('"')
+            norm_args: list[str] = []
+            for tok in parts[1:]:
+                unq = tok.strip('"')
+                low = unq.lower()
+                if (
+                    _BARE_WEB_URL_RE.match(unq)
+                    and not any(low.endswith(ext) for ext in _LOCAL_EXTS)
+                    and not _URI_SCHEME_RE.match(unq)
+                ):
+                    norm_args.append(f"https://{unq}")
+                else:
+                    norm_args.append(tok)
+            return exe, " ".join(norm_args)
+    low_clean = clean.lower()
+    if (
+        "/" in clean
+        and _BARE_WEB_URL_RE.match(clean)
+        and not any(low_clean.endswith(ext) for ext in _LOCAL_EXTS)
+    ):
+        return f"https://{clean}", None
+    return clean, None
