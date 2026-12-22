@@ -679,7 +679,7 @@ class HyperDiveUiController:
                 self._input_mode = input_mode
 
         if provider in ("gemini_live", "qwen_omni"):
-            return self._start_live_omni_run(goal=clean_goal, provider=provider)
+            return self._start_live_omni_run(goal=clean_goal, provider=provider, tier=tier)
 
         with self._lock:
             if self._running:
@@ -747,7 +747,7 @@ class HyperDiveUiController:
         self._worker.start()
         return {"started": True, "provider": resolved.name, "model": resolved.fast_model}
 
-    def _start_live_omni_run(self, *, goal: str, provider: str) -> dict[str, Any]:
+    def _start_live_omni_run(self, *, goal: str, provider: str, tier: str = "auto") -> dict[str, Any]:
         env = load_env_map(cwd=self._config.repo_dir)
         api_key = (
             env.get("GEMINI_API_KEY", "").strip()
@@ -769,14 +769,18 @@ class HyperDiveUiController:
             cur_input_mode = self._input_mode
             cur_ctrl_mode = self._control_mode
 
+        # Live-verified on gemini-4-live: MINIMAL is reliable + sub-400ms with tools (LOW/MEDIUM trigger
+        # server-side errors on tool calls); deep reasoning routes through the `smart_plan` tool.
+        thinking_lvl = "MINIMAL"
         cfg = LiveSessionConfig(
             provider="gemini_live" if provider == "gemini_live" else "qwen_omni",
             input_mode="voice" if cur_input_mode == "voice" else "chat",
             api_key=api_key,
             ws_url=ws_url or None,
             voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
+            thinking_level=thinking_lvl,  # type: ignore[arg-type]
         )
-        session_key = f"{cfg.provider}:{cfg.input_mode}:{cfg.resolved_model()}:{cur_ctrl_mode.value}"
+        session_key = f"{cfg.provider}:{cfg.input_mode}:{cfg.resolved_model()}:{thinking_lvl}:{cur_ctrl_mode.value}"
         reused = bool(self._live_session and self._live_session.connected and self._live_provider_key == session_key)
         self._push_event(
             "run_start",

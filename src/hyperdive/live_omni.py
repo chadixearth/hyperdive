@@ -31,28 +31,18 @@ GEMINI_LIVE_WS_BASE = (
 )
 
 LIVE_SYSTEM_INSTRUCTION = (
-    "You are HyperDive, a fast realtime Windows desktop agent actively controlling the user's PC.\n"
+    "You are HyperDive, a fast AND smart Windows desktop agent actively controlling the user's PC.\n"
     "CRITICAL RULES:\n"
-    "1. NEVER claim you completed a task if `act_batch` returned `completed: false` or `error` — "
-    "read the error, call `get_screen_delta(force_full=true)` or `inspect_screen`, and retry cleanly.\n"
-    "2. The live video frames have cyan physical-pixel coordinate grid lines (0..1920 x 0..1080) stamped on them. "
-    "Use those exact physical coordinates when clicking or dragging on canvases/games.\n"
-    "3. NEVER stop after only `get_screen_delta` — execute the task via `act_batch` until actually complete!\n"
-    "4. Supported `act_batch` action ops:\n"
-    "   - `open_app`: {\"op\":\"open_app\",\"app\":\"mspaint.exe\"}\n"
-    "   - `click` / `double_click` / `right_click`: pass `id` (ONLY an id returned by `get_screen_delta`) OR physical `x` and `y`!\n"
-    "   - `drag` (draw smooth strokes/shapes):\n"
-    "     * polyline: {\"op\":\"drag\",\"points\":[[x1,y1],[x2,y2],[x3,y3]]}\n"
-    "     * circle (e.g. head/eyes): {\"op\":\"drag\",\"shape\":\"circle\",\"x\":700,\"y\":420,\"radius\":45}\n"
-    "     * smile arc: {\"op\":\"drag\",\"shape\":\"arc\",\"x\":700,\"y\":430,\"radius\":20}\n"
-    "     * rectangle: {\"op\":\"drag\",\"shape\":\"rect\",\"x\":700,\"y\":530,\"w\":70,\"h\":90}\n"
-    "   - `type`: {\"op\":\"type\",\"text\":\"hello\"}\n"
-    "   - `hotkey`: {\"op\":\"hotkey\",\"keys\":[\"ctrl\",\"n\"]}\n"
-    "   - `wait_ui_change`: {\"op\":\"wait_ui_change\",\"timeout_ms\":1500}\n"
-    "5. To draw in Paint (`mspaint.exe`): open `mspaint.exe` + `wait_ui_change(1500)` + `return_delta: true`. "
-    "Paint's ribbon/toolbar occupies the top ~210 px of `active_window.rect`, so ALWAYS draw inside the white "
-    "canvas area (`y >= rect.y + 230`, centered around `x = rect.x + rect.w/2`)! Use `shape: 'circle'` for the "
-    "head, `shape: 'arc'` for the smile, small `circle`s for eyes, and `points` for hair, body, arms, and legs.\n"
+    "1. NEVER claim you completed a task if any tool returned `completed: false`, `pasted: false`, or `error` — "
+    "fix the issue and retry.\n"
+    "2. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, SCENE, OR ILLUSTRATION (in Paint or any canvas app):\n"
+    "   **ALWAYS use `draw_on_canvas`** — NEVER try to hand-drag 8x8 lines or characters with raw mouse drags!\n"
+    "   - Chessboard example: `draw_on_canvas(width=640, height=640, open_paint=true, clear_first=true, elements=[{\"type\":\"checkerboard\",\"rows\":8,\"cols\":8,\"size\":520,\"light\":\"#f0d9b5\",\"dark\":\"#b58863\",\"labels\":true}])`\n"
+    "   - Rich illustration example (kid, house, diagram): compose colorful layered `rect`, `circle`, `ellipse`, `polygon`, `line`, `arc` (smile), and `text` elements in `draw_on_canvas(width=800, height=600, open_paint=true, clear_first=true, elements=[...])`!\n"
+    "3. For complex reasoning, dense UIs, or rich artwork specs, call `smart_plan(task)` first to consult the deep planner, then execute its plan!\n"
+    "4. For UI clicks/typing/navigation, use `act_batch` (`open_app`, `click`, `drag`, `type`, `hotkey`, `wait_ui_change`) "
+    "using element `id`s from `get_screen_delta` OR exact physical `[x, y]` coordinates from the cyan screen grid.\n"
+    "5. After drawing or a complex multi-step UI edit, call `inspect_screen` if unsure to verify the result actually looks right.\n"
     "6. Keep spoken/text replies brief (<=15 words) AFTER verifying all actions succeeded."
 )
 
@@ -132,6 +122,8 @@ LIVE_TOOL_NAMES: frozenset[str] = frozenset(
         "inspect_screen",
         "highlight",
         "act_batch",
+        "draw_on_canvas",
+        "smart_plan",
         "clear_hud",
         "recall_memory",
         "replay_memory",
@@ -226,6 +218,54 @@ def _gemini_tool_declarations() -> list[dict[str, Any]]:
                     },
                 },
                 "required": ["actions"],
+            }
+        elif name == "draw_on_canvas":
+            params = {
+                "type": "OBJECT",
+                "properties": {
+                    "width": {"type": "INTEGER", "description": "Canvas width (default 800, max 1600)."},
+                    "height": {"type": "INTEGER", "description": "Canvas height (default 600, max 1200)."},
+                    "bg": {"type": "STRING", "description": "Background hex color (default '#ffffff')."},
+                    "open_paint": {"type": "BOOLEAN", "description": "Open MS Paint automatically if not active."},
+                    "clear_first": {"type": "BOOLEAN", "description": "Clear existing canvas before pasting."},
+                    "elements": {
+                        "type": "ARRAY",
+                        "description": "Vector drawing elements (checkerboard, rect, circle, ellipse, polygon, line, arc, text).",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "type": {"type": "STRING", "description": "checkerboard | rect | circle | ellipse | polygon | line | arc | text"},
+                                "x": {"type": "INTEGER"},
+                                "y": {"type": "INTEGER"},
+                                "w": {"type": "INTEGER"},
+                                "h": {"type": "INTEGER"},
+                                "cx": {"type": "INTEGER"},
+                                "cy": {"type": "INTEGER"},
+                                "r": {"type": "INTEGER"},
+                                "size": {"type": "INTEGER"},
+                                "rows": {"type": "INTEGER"},
+                                "cols": {"type": "INTEGER"},
+                                "light": {"type": "STRING"},
+                                "dark": {"type": "STRING"},
+                                "border": {"type": "STRING"},
+                                "labels": {"type": "BOOLEAN"},
+                                "fill": {"type": "STRING"},
+                                "outline": {"type": "STRING"},
+                                "color": {"type": "STRING"},
+                                "width": {"type": "INTEGER"},
+                                "start": {"type": "NUMBER"},
+                                "end": {"type": "NUMBER"},
+                                "text": {"type": "STRING"},
+                                "points": {
+                                    "type": "ARRAY",
+                                    "items": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                                },
+                            },
+                            "required": ["type"],
+                        },
+                    },
+                },
+                "required": ["elements"],
             }
         else:
             params = _to_gemini_schema(tool["inputSchema"])
@@ -428,7 +468,7 @@ class GeminiLiveAdapter:
                         self._emit(LiveEvent(kind="audio", audio_pcm=pcm, epoch=self.clock.current))
                     )
 
-            if sc.get("turnComplete") is True:
+            if sc.get("turnComplete") is True and sc.get("interactionStatus") != "IN_PROGRESS":
                 events.append(self._emit(LiveEvent(kind="turn_complete", epoch=self.clock.current)))
 
         tc = msg.get("toolCall") or {}

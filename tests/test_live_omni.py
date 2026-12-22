@@ -300,6 +300,15 @@ def test_persistent_live_session_reuses_single_websocket_across_turns() -> None:
         assert "Reply #2: Second prompt" in "".join(e.text for e in ev2 if e.kind == "text")
         new_ep = session.interrupt("barge_in")
         assert new_ep == 2
+
+        # Verify interactionStatus='IN_PROGRESS' suppresses premature turn_complete!
+        ev_in_prog = asyncio.run(
+            adapter.handle_server_message(
+                None,
+                {"serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"}},
+            )
+        )
+        assert not any(e.kind == "turn_complete" for e in ev_in_prog)
     finally:
         session.close()
         async def _shutdown_srv() -> None:

@@ -14,7 +14,9 @@ import time
 from typing import Any, Callable, TextIO
 
 from hyperdive import __version__
+from hyperdive.canvas_draw import image_to_cf_dib, render_vector_scene
 from hyperdive.capture import encode_visual_crop
+from hyperdive.config import resolve_provider
 from hyperdive.dpi import get_foreground_window_info
 from hyperdive.engine import PerceptionEngine
 from hyperdive.executor import SpeculativeExecutor
@@ -261,6 +263,66 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "dismiss_modals": {"type": "boolean", "default": True},
                 "dismiss_cookies": {"type": "boolean", "default": False},
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "draw_on_canvas",
+        "description": (
+            "Render crisp, mathematically accurate vector art (chessboards, grids, diagrams, "
+            "illustrations, shapes, text) using safe Pillow primitives in <20ms and paste it "
+            "directly into MS Paint (or any active canvas app) via Win32 CF_DIB clipboard + Ctrl+V. "
+            "ALWAYS prefer this over raw mouse dragging for chessboards, scenes, diagrams, or drawings!"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "width": {"type": "integer", "default": 800, "minimum": 64, "maximum": 1600},
+                "height": {"type": "integer", "default": 600, "minimum": 64, "maximum": 1200},
+                "bg": {"type": "string", "default": "#ffffff", "description": "Background hex color."},
+                "elements": {
+                    "type": "array",
+                    "description": (
+                        "Ordered vector elements (bottom to top): "
+                        "{type:'checkerboard', rows:8, cols:8, size:480, light:'#f0d9b5', dark:'#b58863', labels:true}, "
+                        "{type:'rect', x, y, w, h, fill, outline, width}, "
+                        "{type:'circle', cx, cy, r, fill, outline, width}, "
+                        "{type:'ellipse', x, y, w, h, fill, outline, width}, "
+                        "{type:'polygon', points:[[x,y],...], fill, outline}, "
+                        "{type:'line', points:[[x,y],...], color, width}, "
+                        "{type:'arc', cx, cy, r, start, end, color, width}, "
+                        "{type:'text', x, y, text, color, size}."
+                    ),
+                    "items": {"type": "object"},
+                },
+                "open_paint": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Automatically open MS Paint if not already active before pasting.",
+                },
+                "clear_first": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Send Ctrl+A, Delete before pasting to clear existing canvas.",
+                },
+            },
+            "required": ["elements"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "smart_plan",
+        "description": (
+            "Delegate complex spatial, creative, or multi-step reasoning to the Slow Deep Planner "
+            "model (e.g., gemini-3.8-flash) with a live coordinate-gridded screenshot and UIA tree. "
+            "Use when a task requires careful planning, dense UI navigation, or rich drawing specs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "Exact complex goal to plan carefully."},
+            },
+            "required": ["task"],
             "additionalProperties": False,
         },
     },
@@ -703,6 +765,148 @@ class HyperDiveMcpServer:
                 "duration_s": duration_s,
                 "triggered_count": len(actions),
                 "actions": actions,
+            }
+
+        if name == "draw_on_canvas":
+            t0 = time.perf_counter()
+            img = render_vector_scene(
+                {
+                    "width": args.get("width", 800),
+                    "height": args.get("height", 600),
+                    "bg": args.get("bg", "#ffffff"),
+                    "elements": args.get("elements") or [],
+                }
+            )
+            dib = image_to_cf_dib(img)
+            render_ms = (time.perf_counter() - t0) * 1000.0
+            if self.control_mode != ControlMode.CONTROL:
+                return {
+                    "rendered": True,
+                    "pasted": False,
+                    "control_mode": self.control_mode.value,
+                    "size": [img.width, img.height],
+                    "elements": len(args.get("elements") or []),
+                    "render_ms": round(render_ms, 2),
+                    "detail": "Tutor Mode active (read-only); switch to Control Mode to paste onto canvas.",
+                }
+
+            win = self._get_active_window()
+            if bool(args.get("open_paint", True)) and win.exe.lower() != "mspaint.exe":
+                self.executor._driver.open_app("mspaint.exe")
+                deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < deadline:
+                    win = self._get_active_window()
+                    if win.exe.lower() == "mspaint.exe":
+                        time.sleep(0.25)
+                        break
+                    time.sleep(0.08)
+
+            # Respect hardcoded PrivacyMask: never paste into sensitive/password/banking windows.
+            if self.executor._policy._privacy.is_sensitive(win):
+                return {
+                    "rendered": True,
+                    "pasted": False,
+                    "halted_reason": "sensitive_window",
+                    "size": [img.width, img.height],
+                }
+
+            self.executor._driver.clipboard_set_image_dib(dib)
+            if bool(args.get("clear_first", False)):
+                self.executor._driver.hotkey(("ctrl", "a"))
+                time.sleep(0.05)
+                self.executor._driver.hotkey(("delete",))
+                time.sleep(0.05)
+            # Focus canvas interior in Paint before Ctrl+V so paste always lands on the canvas.
+            if win.exe.lower() == "mspaint.exe" and not win.rect.is_empty:
+                cx = win.rect.x + win.rect.w // 2
+                cy = min(win.rect.bottom - 60, win.rect.y + max(240, win.rect.h // 2))
+                self.executor._driver.click(cx, cy, button="left", clicks=1)
+                time.sleep(0.05)
+            self.executor._driver.hotkey(("ctrl", "v"))
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            return {
+                "rendered": True,
+                "pasted": True,
+                "control_mode": self.control_mode.value,
+                "active_exe": win.exe,
+                "size": [img.width, img.height],
+                "elements": len(args.get("elements") or []),
+                "render_ms": round(render_ms, 2),
+                "total_ms": round(total_ms, 2),
+            }
+
+        if name == "smart_plan":
+            task = str(args.get("task", "")).strip()
+            if not task:
+                return {"error": "task cannot be empty"}
+            import httpx
+
+            prov = resolve_provider("auto")
+            step = self.perception.step(force_full=True, update_hud=False)
+            self._refresh_node_map(step.delta)
+            img_b64 = None
+            if prov.supports_vision and getattr(step, "frame", None) is not None:
+                img_b64, _, _ = encode_visual_crop(
+                    step.frame.bgra,
+                    step.delta.active_window.rect,
+                    grid=True,
+                    grid_step=200,
+                    quality=70,
+                )
+            prompt_text = (
+                f"Task: {task}\n"
+                f"Active window: {json.dumps(step.delta.active_window.to_dict())}\n"
+                f"Visible UIA nodes (top 30): {json.dumps([n.to_dict() for n in step.delta.added[:30]])}\n"
+                "Return a concise, accurate, actionable step-by-step plan (or exact draw_on_canvas JSON "
+                "elements if this is a drawing/diagram request). Be geometrically precise."
+            )
+            user_content: Any = (
+                [
+                    {"type": "text", "text": prompt_text},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
+                ]
+                if img_b64
+                else prompt_text
+            )
+            headers: dict[str, str] = {"Content-Type": "application/json"}
+            if prov.api_key:
+                if prov.api_style == "anthropic":
+                    headers["x-api-key"] = prov.api_key
+                    headers["anthropic-version"] = "2023-06-01"
+                else:
+                    headers["Authorization"] = f"Bearer {prov.api_key}"
+            t0 = time.perf_counter()
+            with httpx.Client(timeout=25.0) as client:
+                if prov.api_style == "anthropic":
+                    resp = client.post(
+                        f"{prov.base_url}/messages",
+                        headers=headers,
+                        json={
+                            "model": prov.slow_model,
+                            "max_tokens": 900,
+                            "messages": [{"role": "user", "content": prompt_text}],
+                        },
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    plan_text = "".join(b.get("text", "") for b in (data.get("content") or []) if b.get("type") == "text")
+                else:
+                    resp = client.post(
+                        f"{prov.base_url}/chat/completions",
+                        headers=headers,
+                        json={
+                            "model": prov.slow_model,
+                            "max_tokens": 900,
+                            "messages": [{"role": "user", "content": user_content}],
+                        },
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    plan_text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+            return {
+                "planner_model": f"{prov.name}:{prov.slow_model}",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "plan": plan_text[:2500],
             }
 
         raise KeyError(f"Unknown MCP tool: {name}")

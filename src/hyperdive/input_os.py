@@ -28,6 +28,7 @@ MOUSEEVENTF_ABSOLUTE: Final[int] = 0x8000
 KEYEVENTF_KEYUP: Final[int] = 0x0002
 KEYEVENTF_UNICODE: Final[int] = 0x0004
 
+CF_DIB: Final[int] = 8
 CF_UNICODETEXT: Final[int] = 13
 GMEM_MOVEABLE: Final[int] = 0x0002
 SW_SHOWNORMAL: Final[int] = 1
@@ -134,6 +135,8 @@ class InputDriver(Protocol):
     def scroll(self, delta: int, *, x: int | None = None, y: int | None = None) -> None: ...
 
     def clipboard_set(self, text: str) -> None: ...
+
+    def clipboard_set_image_dib(self, dib_bytes: bytes) -> None: ...
 
     def open_app(self, app: str) -> None: ...
 
@@ -377,6 +380,33 @@ class Win32InputDriver:
                 self._k32.GlobalUnlock(hmem)
             if not self._u32.SetClipboardData(CF_UNICODETEXT, hmem):
                 raise OSError(f"SetClipboardData failed: {ctypes.get_last_error()}")
+        finally:
+            self._u32.CloseClipboard()
+
+    def clipboard_set_image_dib(self, dib_bytes: bytes) -> None:
+        """Place a Windows CF_DIB bitmap onto the clipboard for instant Ctrl+V paste into Paint/apps."""
+        if not dib_bytes:
+            return
+        for _ in range(5):
+            if self._u32.OpenClipboard(0):
+                break
+            time.sleep(0.01)
+        else:
+            raise OSError("Failed to open Win32 clipboard for image")
+        try:
+            self._u32.EmptyClipboard()
+            hmem = self._k32.GlobalAlloc(GMEM_MOVEABLE, len(dib_bytes))
+            if not hmem:
+                raise OSError("GlobalAlloc failed for clipboard DIB")
+            ptr = self._k32.GlobalLock(hmem)
+            if not ptr:
+                raise OSError("GlobalLock failed for clipboard DIB")
+            try:
+                ctypes.memmove(ptr, dib_bytes, len(dib_bytes))
+            finally:
+                self._k32.GlobalUnlock(hmem)
+            if not self._u32.SetClipboardData(CF_DIB, hmem):
+                raise OSError(f"SetClipboardData(CF_DIB) failed: {ctypes.get_last_error()}")
         finally:
             self._u32.CloseClipboard()
 
