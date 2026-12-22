@@ -82,6 +82,10 @@ class LiveSessionConfig:
     def resolved_modality(self) -> Literal["TEXT", "AUDIO"]:
         if self.response_modality is not None:
             return self.response_modality
+        # Gemini 4 Live BidiGenerateContent requires AUDIO response modality (returns 1007 on TEXT);
+        # in Chat-only mode we receive instant text via outputAudioTranscription and mute audio playback.
+        if self.provider == "gemini_live":
+            return "AUDIO"
         return "AUDIO" if self.input_mode == "voice" else "TEXT"
 
     def resolved_model(self) -> str:
@@ -298,7 +302,8 @@ class GeminiLiveAdapter:
                 inline = part.get("inlineData") or {}
                 if inline.get("data"):
                     pcm = base64.b64decode(inline["data"])
-                    self.playback.enqueue(pcm)
+                    if self.config.input_mode == "voice":
+                        self.playback.enqueue(pcm)
                     events.append(
                         self._emit(LiveEvent(kind="audio", audio_pcm=pcm, epoch=self.clock.current))
                     )
@@ -729,11 +734,15 @@ class PersistentLiveSession:
     def close(self) -> None:
         self._closed = True
         self._connected = False
-        if self._loop is not None:
-            if self._stop_async is not None:
-                self._loop.call_soon_threadsafe(self._stop_async.set)
-            if self._turn_done is not None:
-                self._loop.call_soon_threadsafe(self._turn_done.set)
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                if self._stop_async is not None:
+                    loop.call_soon_threadsafe(self._stop_async.set)
+                if self._turn_done is not None:
+                    loop.call_soon_threadsafe(self._turn_done.set)
+            except RuntimeError:
+                pass
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.5)
         self._thread = None

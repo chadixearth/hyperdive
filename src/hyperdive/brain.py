@@ -305,9 +305,12 @@ class BrainRouter:
                 {"role": "user", "content": user_msg_content},
             ],
         }
-        # Request strict JSON mode where widely supported (OpenAI/DeepSeek/Groq/Cerebras/Ollama).
-        if self._provider.name in ("deepseek", "openai", "groq", "cerebras", "ollama"):
+        # Request strict JSON mode where widely supported (OpenAI/DeepSeek/Groq/Cerebras/Gemini/Ollama).
+        if self._provider.name in ("deepseek", "openai", "groq", "cerebras", "gemini", "ollama"):
             body["response_format"] = {"type": "json_object"}
+        # Disable hidden thinking on fast Gemini Flash Lite turns for lowest TTFA (~800ms vs 3200ms).
+        if self._provider.name == "gemini" and "flash-lite" in model.lower():
+            body["reasoning_effort"] = "none"
 
         return self._execute_sse(
             url=url,

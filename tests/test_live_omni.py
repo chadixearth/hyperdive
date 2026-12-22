@@ -143,10 +143,12 @@ def test_gemini_live_chat_mode_websocket_tools_and_interruption() -> None:
             frame = np.full((360, 640, 4), 100, dtype=np.uint8)
             events = await adapter.run_chat_turn("What is on screen?", frame_bgra=frame)
 
-        # Verify Gemini 4 Live setup schema for Chat-only mode
+        # Verify Gemini 4 Live setup schema for Chat-only mode (AUDIO + outputAudioTranscription
+        # because live v1beta rejects TEXT-only with 1007; playback stays muted in chat mode).
         setup = received_client_msgs[0]["setup"]
         assert setup["model"] == "models/gemini-4-live"
-        assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+        assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
+        assert "outputAudioTranscription" in setup
         assert setup["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MINIMAL"
         assert setup["proactivity"] == {"proactiveVideo": True}
         assert setup["tools"][0]["functionDeclarations"][0]["behavior"] == "NON_BLOCKING"

@@ -39,8 +39,8 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         api_style="openai",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
         api_key_env="GEMINI_API_KEY",
-        fast_model="gemini-2.5-flash",
-        slow_model="gemini-2.5-pro",
+        fast_model="gemini-3.5-flash-lite",
+        slow_model="gemini-3.8-flash",
         supports_vision=True,
     ),
     "openrouter": ProviderPreset(
