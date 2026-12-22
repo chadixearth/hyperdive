@@ -220,8 +220,8 @@ class ActionStep:
     keys: tuple[str, ...] = ()
     delta: int = 0
     label: str = ""
-    ms: int = 180
-    timeout_ms: int = 600
+    ms: int = 0
+    timeout_ms: int = 400
     app: str = ""
 
     @classmethod
@@ -243,8 +243,8 @@ class ActionStep:
             keys=keys,
             delta=int(data.get("delta", 0)),
             label=str(data.get("label", "")),
-            ms=max(0, min(5000, int(data.get("ms", 180)))),
-            timeout_ms=max(50, min(10_000, int(data.get("timeout_ms", 600)))),
+            ms=max(0, min(5000, int(data.get("ms", 0)))),
+            timeout_ms=max(50, min(10_000, int(data.get("timeout_ms", 400)))),
             app=str(data.get("app", "")).strip(),
         )
 

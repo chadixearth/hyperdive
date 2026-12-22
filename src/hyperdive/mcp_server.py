@@ -114,6 +114,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     "items": {"type": "object"},
                     "description": "Ordered list of ActionStep objects (highlight, click, type, hotkey, scroll, wait_ui_change, open_app, clipboard_set).",
                 },
+                "return_delta": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, immediately capture and return the post-action ScreenDelta in the same response to save an MCP round trip.",
+                },
             },
             "required": ["epoch", "actions"],
             "additionalProperties": False,
@@ -268,13 +273,29 @@ class HyperDiveMcpServer:
                 fallback_epoch=self.perception.clock.current,
             )
             active_win = self._last_active_window or get_foreground_window_info()
+            start_hwnd = active_win.hwnd
+            pre_ver = (
+                self.perception.uia._events.version_for(start_hwnd)
+                if (self.perception.uia._events is not None and start_hwnd)
+                else -1
+            )
+
+            def _ui_changed() -> bool:
+                cur_win = get_foreground_window_info()
+                if cur_win.hwnd and cur_win.hwnd != start_hwnd:
+                    return True
+                if self.perception.uia._events is not None and start_hwnd:
+                    return self.perception.uia._events.version_for(start_hwnd) != pre_ver
+                return False
+
             res = self.executor.execute_batch(
                 batch,
                 node_map=self._node_map,
                 active_window=active_win,
                 control_mode=self.control_mode,
+                wait_for_change_fn=_ui_changed,
             )
-            return {
+            out: dict[str, Any] = {
                 "control_mode": self.control_mode.value,
                 "epoch": res.epoch,
                 "completed": res.completed,
@@ -292,6 +313,11 @@ class HyperDiveMcpServer:
                     for o in res.outcomes
                 ],
             }
+            if bool(args.get("return_delta", False)):
+                step = self.perception.step(force_full=False, update_hud=False)
+                out["delta"] = step.delta.to_dict()
+                out["node_hashes"] = self._refresh_node_map(step.delta)
+            return out
 
         if name == "wait_for_change":
             timeout_ms = max(50, min(10_000, int(args.get("timeout_ms", 1000))))

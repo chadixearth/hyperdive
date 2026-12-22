@@ -320,8 +320,8 @@ class UiaInspector:
 
     def __init__(
         self,
-        max_nodes: int = 250,
-        timeout_ms: int = 50,
+        max_nodes: int = 120,
+        timeout_ms: int = 25,
         enable_event_hooks: bool = True,
         cache_ttl_ms: float = 400.0,
     ) -> None:
