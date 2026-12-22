@@ -7,11 +7,16 @@ without ever touching, scraping, or proxying user subscription credentials.
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import sys
 import threading
 import time
 from typing import Any, Callable, TextIO
+
+import numpy as np
+from PIL import Image, ImageDraw
 
 from hyperdive import __version__
 from hyperdive.dpi import get_foreground_window_info
@@ -23,6 +28,7 @@ from hyperdive.protocol import (
     ActionBatch,
     ControlMode,
     OverlayBox,
+    Rect,
     UiNode,
 )
 
@@ -145,7 +151,82 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": "Clear all highlights and banners from the desktop HUD overlay.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
+    {
+        "name": "inspect_screen",
+        "description": (
+            "Capture the active window (or an explicit [x, y, w, h] screen region) as a JPEG image "
+            "with an optional physical-pixel coordinate grid. Use for 2D/3D games, Canvas apps, "
+            "or visual UI where UIA/OCR text is insufficient."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "region": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Optional [x, y, w, h] physical pixel crop; defaults to active window.",
+                },
+                "grid": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Overlay subtle physical-pixel coordinate grid lines and labels.",
+                },
+                "grid_step": {
+                    "type": "integer",
+                    "default": 150,
+                    "minimum": 50,
+                    "maximum": 400,
+                },
+                "quality": {
+                    "type": "integer",
+                    "default": 72,
+                    "minimum": 30,
+                    "maximum": 95,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
+
+
+def _encode_visual_crop(
+    frame_bgra: np.ndarray,
+    crop_rect: Rect,
+    *,
+    grid: bool = True,
+    grid_step: int = 150,
+    quality: int = 72,
+) -> tuple[str, int, int]:
+    """Crop BGRA frame to crop_rect, optionally stamp physical pixel coordinates, return base64 JPEG."""
+    h, w = frame_bgra.shape[:2]
+    r = crop_rect.clip(w, h)
+    if r.is_empty:
+        r = Rect(0, 0, w, h)
+    patch = np.ascontiguousarray(frame_bgra[r.y : r.bottom, r.x : r.right, :])
+    img = Image.frombuffer("RGB", (r.w, r.h), memoryview(patch), "raw", "BGRX", 0, 1).copy()
+
+    if grid:
+        draw = ImageDraw.Draw(img)
+        step = max(50, int(grid_step))
+        first_x = ((r.x + step - 1) // step) * step
+        for sx in range(first_x, r.right, step):
+            lx = sx - r.x
+            draw.line([(lx, 0), (lx, r.h)], fill=(0, 229, 255), width=1)
+            draw.rectangle([(lx + 2, 2), (lx + 38, 15)], fill=(15, 23, 42))
+            draw.text((lx + 4, 3), str(sx), fill=(0, 229, 255))
+        first_y = ((r.y + step - 1) // step) * step
+        for sy in range(first_y, r.bottom, step):
+            ly = sy - r.y
+            draw.line([(0, ly), (r.w, ly)], fill=(0, 229, 255), width=1)
+            draw.rectangle([(2, ly + 2), (38, ly + 15)], fill=(15, 23, 42))
+            draw.text((4, ly + 3), str(sy), fill=(0, 229, 255))
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=False)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), r.w, r.h
 
 
 class HyperDiveMcpServer:
@@ -364,6 +445,45 @@ class HyperDiveMcpServer:
                 self.perception.hud.clear()
             return {"cleared": True}
 
+        if name == "inspect_screen":
+            frame = self.perception.capturer.grab(force_fresh=False)
+            win = get_foreground_window_info()
+            fh, fw = frame.bgra.shape[:2]
+            raw_reg = args.get("region")
+            if isinstance(raw_reg, list) and len(raw_reg) == 4:
+                crop = Rect(int(raw_reg[0]), int(raw_reg[1]), int(raw_reg[2]), int(raw_reg[3])).clip(fw, fh)
+            elif not win.rect.is_empty:
+                crop = win.rect.clip(fw, fh)
+            else:
+                crop = Rect(0, 0, fw, fh)
+            b64, iw, ih = _encode_visual_crop(
+                frame.bgra,
+                crop,
+                grid=bool(args.get("grid", True)),
+                grid_step=int(args.get("grid_step", 150)),
+                quality=int(args.get("quality", 72)),
+            )
+            return {
+                "_mcp_content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "epoch": self.perception.clock.current,
+                                "control_mode": self.control_mode.value,
+                                "active_window": win.to_dict(),
+                                "crop_rect": crop.to_list(),
+                                "image_size": [iw, ih],
+                                "capture_ms": round(frame.capture_ms, 2),
+                            },
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                    },
+                    {"type": "image", "data": b64, "mimeType": "image/jpeg"},
+                ]
+            }
+
         raise KeyError(f"Unknown MCP tool: {name}")
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -399,16 +519,20 @@ class HyperDiveMcpServer:
                 tool_name = str(params.get("name", ""))
                 tool_args = params.get("arguments") or {}
                 payload = self.call_tool(tool_name, tool_args)
+                if isinstance(payload, dict) and "_mcp_content" in payload:
+                    content = payload["_mcp_content"]
+                else:
+                    content = [
+                        {
+                            "type": "text",
+                            "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                        }
+                    ]
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-                            }
-                        ],
+                        "content": content,
                         "isError": False,
                     },
                 }

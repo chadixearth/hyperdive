@@ -7,6 +7,8 @@ import io
 import json
 from typing import Literal, Sequence
 
+import numpy as np
+
 from hyperdive.mcp_server import HyperDiveMcpServer
 from hyperdive.protocol import (
     ActiveWindow,
@@ -35,6 +37,14 @@ class _FakeStep:
 
 class _FakeCapturer:
     backend = "winrt"
+
+    def grab(self, force_fresh: bool = False):
+        class _F:
+            bgra = np.full((600, 800, 4), 120, dtype=np.uint8)
+            capture_ms = 1.8
+            backend = "winrt"
+
+        return _F()
 
 
 class _FakeUia:
@@ -138,7 +148,18 @@ def test_mcp_stdio_handshake_tools_and_safety_gates() -> None:
     assert replies[0]["result"]["serverInfo"]["name"] == "hyperdive"
     assert replies[1]["result"] == {}
     tool_names = {t["name"] for t in replies[2]["result"]["tools"]}
-    assert {"get_screen_delta", "highlight", "act_batch", "wait_for_change", "get_status", "clear_hud"} <= tool_names
+    assert {"get_screen_delta", "highlight", "act_batch", "wait_for_change", "get_status", "clear_hud", "inspect_screen"} <= tool_names
+
+    # Verify inspect_screen returns both text metadata and an MCP image/jpeg block!
+    img_reply = srv.handle_message(
+        {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "inspect_screen", "arguments": {"region": [0, 0, 400, 300], "grid": True}}}
+    )
+    assert img_reply is not None
+    content = img_reply["result"]["content"]
+    assert content[0]["type"] == "text"
+    assert content[1]["type"] == "image"
+    assert content[1]["mimeType"] == "image/jpeg"
+    assert len(content[1]["data"]) > 100
 
     delta_payload = json.loads(replies[3]["result"]["content"][0]["text"])
     assert delta_payload["control_mode"] == "tutor"

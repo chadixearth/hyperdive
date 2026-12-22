@@ -121,6 +121,7 @@ def test_agent_loop_runs_two_turns_and_completes_with_mode_toggle() -> None:
         api_key_env=None,
     )
     brain = BrainRouter(prov, epoch_clock=perception.clock, transport=httpx.MockTransport(handler))
+    fake_win = ActiveWindow("Settings — Chrome", "chrome.exe", Rect(0, 0, 1920, 1040), hwnd=10)
     agent = AgentLoop(
         brain=brain,
         perception=perception,  # type: ignore[arg-type]
@@ -128,6 +129,7 @@ def test_agent_loop_runs_two_turns_and_completes_with_mode_toggle() -> None:
         driver=driver,
         enable_hud=False,
         enable_killswitch=False,
+        get_active_window=lambda: fake_win,
     )
     try:
         # Starts in safe Tutor Mode by default; physical toggle switches to Control Mode.

@@ -51,6 +51,7 @@ class AgentLoop:
         confirm_callback: ConfirmCallback = native_confirm_dialog,
         enable_hud: bool = True,
         enable_killswitch: bool = True,
+        get_active_window=None,
     ) -> None:
         self._owns_perception = perception is None
         self.perception = perception or PerceptionEngine(
@@ -67,7 +68,7 @@ class AgentLoop:
         if self.perception.killswitch is not None:
             self.perception.killswitch._mode_toggle_callback = self.toggle_control_mode
 
-        self.executor = SpeculativeExecutor(
+        exec_kwargs: dict = dict(
             epoch_clock=self.perception.clock,
             policy=policy or SafetyPolicy(),
             driver=driver or Win32InputDriver(),
@@ -75,6 +76,9 @@ class AgentLoop:
             killswitch=self.perception.killswitch,
             confirm_callback=confirm_callback,
         )
+        if get_active_window is not None:
+            exec_kwargs["get_active_window"] = get_active_window
+        self.executor = SpeculativeExecutor(**exec_kwargs)
 
     @property
     def control_mode(self) -> ControlMode:

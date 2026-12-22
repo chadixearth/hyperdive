@@ -87,11 +87,20 @@ class PerceptionEngine:
         ocr_ms = 0.0
         if self.ocr is not None and (force_ocr or uia_count < self._ocr_threshold):
             regions: list[Rect] = []
+            aw = active_window.rect
             for dr in frame.dirty_rects:
-                if dr.intersects(active_window.rect):
-                    regions.append(dr)
-            if not regions and not active_window.rect.is_empty:
-                regions = [active_window.rect]
+                if dr.intersects(aw):
+                    # Clip dirty rect strictly to active_window so background apps aren't OCR'd.
+                    clipped = Rect.from_ltrb(
+                        max(dr.x, aw.x),
+                        max(dr.y, aw.y),
+                        min(dr.right, aw.right),
+                        min(dr.bottom, aw.bottom),
+                    )
+                    if not clipped.is_empty:
+                        regions.append(clipped)
+            if not regions and not aw.is_empty:
+                regions = [aw]
             ocr_nodes, ocr_ms = self.ocr.recognize_regions(frame.bgra, regions, start_id=1000)
             if ocr_nodes:
                 delta = ScreenDelta(
