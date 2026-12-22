@@ -221,6 +221,11 @@ class WinMmPcmPlayer:
             raise OSError(f"waveOutOpen failed with code {res}")
         self._lock = threading.Lock()
         self._active_headers: list[tuple[bytes, _WAVEHDR]] = []
+        self._last_play_ts: float = 0.0
+
+    @property
+    def is_speaking(self) -> bool:
+        return (time.perf_counter() - self._last_play_ts) < 0.35
 
     def play_chunk(self, pcm_bytes: bytes) -> None:
         if not pcm_bytes or not self._handle:
@@ -233,6 +238,7 @@ class WinMmPcmPlayer:
             self._winmm.waveOutPrepareHeader(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
             self._winmm.waveOutWrite(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
             self._active_headers.append((pcm_bytes, hdr))
+            self._last_play_ts = time.perf_counter()
 
     def _reap_finished(self) -> None:
         WHDR_DONE = 0x00000001
@@ -246,12 +252,14 @@ class WinMmPcmPlayer:
 
     def reset(self) -> None:
         with self._lock:
+            self._last_play_ts = 0.0
             if self._handle:
                 self._winmm.waveOutReset(self._handle)
                 self._reap_finished()
 
     def close(self) -> None:
         with self._lock:
+            self._last_play_ts = 0.0
             if self._handle:
                 self._winmm.waveOutReset(self._handle)
                 for _buf, hdr in self._active_headers:
@@ -259,6 +267,230 @@ class WinMmPcmPlayer:
                 self._active_headers.clear()
                 self._winmm.waveOutClose(self._handle)
                 self._handle = wintypes.HANDLE()
+
+
+class WinMmMicRecorder:
+    """Zero-dependency Windows winmm.dll 16kHz 16-bit mono PCM microphone streamer.
+
+    Uses CALLBACK_EVENT + WaitForSingleObject on a dedicated Python thread (never calls
+    WinMM inside a C callback) with an 8-buffer ring for glitch-free full-duplex voice.
+    """
+
+    WAVE_MAPPER = 0xFFFFFFFF
+    WAVE_FORMAT_PCM = 1
+    CALLBACK_EVENT = 0x00050000
+    WHDR_DONE = 0x00000001
+
+    def __init__(
+        self,
+        *,
+        on_chunk: Callable[[bytes, float], None],
+        sample_rate: int = PCM_INPUT_RATE,
+        channels: int = 1,
+        chunk_ms: int = 40,
+        ring_buffers: int = 8,
+    ) -> None:
+        self._on_chunk = on_chunk
+        self._sample_rate = sample_rate
+        self._channels = channels
+        self._chunk_bytes = int((sample_rate * chunk_ms) // 1000) * channels * 2
+        self._ring_count = max(4, ring_buffers)
+
+        self._winmm = ctypes.WinDLL("winmm", use_last_error=True)
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        self._winmm.waveInGetNumDevs.argtypes = []
+        self._winmm.waveInGetNumDevs.restype = wintypes.UINT
+        self._winmm.waveInOpen.argtypes = [
+            ctypes.POINTER(wintypes.HANDLE),
+            wintypes.UINT,
+            ctypes.POINTER(_WAVEFORMATEX),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            wintypes.DWORD,
+        ]
+        self._winmm.waveInOpen.restype = wintypes.UINT
+        self._winmm.waveInPrepareHeader.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+        self._winmm.waveInPrepareHeader.restype = wintypes.UINT
+        self._winmm.waveInUnprepareHeader.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+        self._winmm.waveInUnprepareHeader.restype = wintypes.UINT
+        self._winmm.waveInAddBuffer.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+        self._winmm.waveInAddBuffer.restype = wintypes.UINT
+        self._winmm.waveInStart.argtypes = [wintypes.HANDLE]
+        self._winmm.waveInStart.restype = wintypes.UINT
+        self._winmm.waveInStop.argtypes = [wintypes.HANDLE]
+        self._winmm.waveInStop.restype = wintypes.UINT
+        self._winmm.waveInReset.argtypes = [wintypes.HANDLE]
+        self._winmm.waveInReset.restype = wintypes.UINT
+        self._winmm.waveInClose.argtypes = [wintypes.HANDLE]
+        self._winmm.waveInClose.restype = wintypes.UINT
+
+        self._k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        self._k32.CreateEventW.restype = wintypes.HANDLE
+        self._k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self._k32.WaitForSingleObject.restype = wintypes.DWORD
+        self._k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._k32.CloseHandle.restype = wintypes.BOOL
+
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._handle = wintypes.HANDLE()
+        self._event_handle = wintypes.HANDLE()
+        self._buffers: list[tuple[ctypes.Array[ctypes.c_char], _WAVEHDR]] = []
+        self._recording = False
+        self._level: float = 0.0
+        self._chunks_captured: int = 0
+
+    @classmethod
+    def input_device_count(cls) -> int:
+        try:
+            w = ctypes.WinDLL("winmm")
+            return int(w.waveInGetNumDevs())
+        except Exception:
+            return 0
+
+    @property
+    def recording(self) -> bool:
+        with self._lock:
+            return self._recording
+
+    @property
+    def level(self) -> int:
+        return int(min(100, round(self._level * 400.0)))
+
+    @property
+    def chunks_captured(self) -> int:
+        return self._chunks_captured
+
+    def start(self) -> None:
+        with self._lock:
+            if self._recording:
+                return
+            if int(self._winmm.waveInGetNumDevs()) <= 0:
+                raise RuntimeError("No Windows microphone input device detected.")
+
+            ev = self._k32.CreateEventW(None, False, False, None)
+            if not ev:
+                raise OSError(f"CreateEventW failed: {ctypes.get_last_error()}")
+            self._event_handle = wintypes.HANDLE(ev)
+
+            wfx = _WAVEFORMATEX(
+                wFormatTag=self.WAVE_FORMAT_PCM,
+                nChannels=self._channels,
+                nSamplesPerSec=self._sample_rate,
+                nAvgBytesPerSec=self._sample_rate * self._channels * 2,
+                nBlockAlign=self._channels * 2,
+                wBitsPerSample=16,
+                cbSize=0,
+            )
+            handle = wintypes.HANDLE()
+            res = int(
+                self._winmm.waveInOpen(
+                    ctypes.byref(handle),
+                    self.WAVE_MAPPER,
+                    ctypes.byref(wfx),
+                    ctypes.c_size_t(ev),
+                    0,
+                    self.CALLBACK_EVENT,
+                )
+            )
+            if res != 0:
+                self._k32.CloseHandle(self._event_handle)
+                self._event_handle = wintypes.HANDLE()
+                raise OSError(f"waveInOpen failed with code {res}")
+
+            self._handle = handle
+            self._buffers = []
+            for _ in range(self._ring_count):
+                buf = ctypes.create_string_buffer(self._chunk_bytes)
+                hdr = _WAVEHDR()
+                hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+                hdr.dwBufferLength = self._chunk_bytes
+                self._winmm.waveInPrepareHeader(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                self._winmm.waveInAddBuffer(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                self._buffers.append((buf, hdr))
+
+            res_start = int(self._winmm.waveInStart(self._handle))
+            if res_start != 0:
+                self._cleanup_handles()
+                raise OSError(f"waveInStart failed with code {res_start}")
+
+            self._stop_ev.clear()
+            self._chunks_captured = 0
+            self._level = 0.0
+            self._recording = True
+            self._thread = threading.Thread(target=self._capture_loop, name="hyperdive-mic-in", daemon=True)
+            self._thread.start()
+
+    def _capture_loop(self) -> None:
+        while not self._stop_ev.is_set():
+            self._k32.WaitForSingleObject(self._event_handle, 80)
+            if self._stop_ev.is_set():
+                break
+            for buf, hdr in self._buffers:
+                if hdr.dwFlags & self.WHDR_DONE:
+                    nbytes = int(hdr.dwBytesRecorded)
+                    pcm = bytes(buf.raw[:nbytes]) if nbytes > 0 else b""
+                    if not self._stop_ev.is_set():
+                        hdr.dwFlags &= ~self.WHDR_DONE
+                        hdr.dwBytesRecorded = 0
+                        self._winmm.waveInAddBuffer(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                    if pcm:
+                        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                        rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+                        self._level = rms
+                        self._chunks_captured += 1
+                        try:
+                            self._on_chunk(pcm, rms)
+                        except Exception:
+                            pass
+
+    def _cleanup_handles(self) -> None:
+        if self._handle:
+            try:
+                self._winmm.waveInStop(self._handle)
+            except Exception:
+                pass
+            try:
+                self._winmm.waveInReset(self._handle)
+            except Exception:
+                pass
+            for _buf, hdr in self._buffers:
+                try:
+                    self._winmm.waveInUnprepareHeader(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                except Exception:
+                    pass
+            try:
+                self._winmm.waveInClose(self._handle)
+            except Exception:
+                pass
+            self._handle = wintypes.HANDLE()
+        self._buffers.clear()
+        if self._event_handle:
+            try:
+                self._k32.CloseHandle(self._event_handle)
+            except Exception:
+                pass
+            self._event_handle = wintypes.HANDLE()
+
+    def stop(self) -> None:
+        with self._lock:
+            if not self._recording:
+                return
+            self._recording = False
+            self._stop_ev.set()
+            if self._handle:
+                try:
+                    self._winmm.waveInReset(self._handle)
+                except Exception:
+                    pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+        with self._lock:
+            self._cleanup_handles()
+            self._level = 0.0
 
 
 class AsrBackend(Protocol):

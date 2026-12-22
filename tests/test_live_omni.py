@@ -319,3 +319,72 @@ def test_persistent_live_session_reuses_single_websocket_across_turns() -> None:
         fut.result(timeout=2.0)
         srv_loop.call_soon_threadsafe(srv_loop.stop)
         t.join(timeout=2.0)
+
+
+def test_persistent_live_session_streams_16khz_pcm_audio_and_audio_end() -> None:
+    import threading
+
+    received_audio: list[dict] = []
+    got_end = threading.Event()
+
+    async def mock_gemini_voice(ws) -> None:
+        setup = json.loads(await ws.recv())
+        assert "setup" in setup
+        assert "inputAudioTranscription" in setup["setup"]
+        await ws.send(json.dumps({"setupComplete": {}}))
+        async for raw in ws:
+            msg = json.loads(raw)
+            ri = msg.get("realtimeInput") or {}
+            if "audio" in ri:
+                received_audio.append(ri["audio"])
+            elif ri.get("audioStreamEnd") is True:
+                got_end.set()
+
+    async def _start_server():
+        srv = await websockets.serve(mock_gemini_voice, "127.0.0.1", 0)
+        return srv, srv.sockets[0].getsockname()[1]
+
+    srv_loop = asyncio.new_event_loop()
+    srv_ready = threading.Event()
+    srv_holder: dict = {}
+
+    def _run_srv() -> None:
+        asyncio.set_event_loop(srv_loop)
+        srv, port = srv_loop.run_until_complete(_start_server())
+        srv_holder["srv"] = srv
+        srv_holder["port"] = port
+        srv_ready.set()
+        srv_loop.run_forever()
+
+    t = threading.Thread(target=_run_srv, daemon=True)
+    t.start()
+    assert srv_ready.wait(timeout=3.0)
+
+    clock = EpochClock(initial=1)
+    cfg = LiveSessionConfig(
+        provider="gemini_live",
+        input_mode="voice",
+        speak_audio=True,
+        ws_url=f"ws://127.0.0.1:{srv_holder['port']}",
+    )
+    adapter = GeminiLiveAdapter(cfg, epoch_clock=clock)
+    session = PersistentLiveSession(adapter)
+    try:
+        session.start(timeout_s=5.0)
+        chunk = b"\x00\x01" * 320
+        assert session.send_audio_pcm(chunk) is True
+        assert session.send_audio_end() is True
+        assert got_end.wait(timeout=2.0)
+        assert len(received_audio) == 1
+        assert received_audio[0]["mimeType"] == "audio/pcm;rate=16000"
+        assert base64.b64decode(received_audio[0]["data"]) == chunk
+    finally:
+        session.close()
+        async def _shutdown_srv() -> None:
+            srv_holder["srv"].close()
+            await srv_holder["srv"].wait_closed()
+
+        fut = asyncio.run_coroutine_threadsafe(_shutdown_srv(), srv_loop)
+        fut.result(timeout=2.0)
+        srv_loop.call_soon_threadsafe(srv_loop.stop)
+        t.join(timeout=2.0)

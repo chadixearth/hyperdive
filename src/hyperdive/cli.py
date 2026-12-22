@@ -29,11 +29,12 @@ from hyperdive.live_omni import (
 from hyperdive.mcp_server import HyperDiveMcpServer
 from hyperdive.memory import ProceduralMemory
 from hyperdive.pip_desktop import PipDesktopSession
-from hyperdive.protocol import ControlMode
+from hyperdive.protocol import AbortReason, ControlMode
 from hyperdive.recorder import MacroRecorder
 from hyperdive.reflex import ReflexConfig, ReflexEngine, ReflexGuard
 from hyperdive.spotlight import SpotlightBar
 from hyperdive.ui_server import run_ui
+from hyperdive.voice import WinMmMicRecorder, WinMmPcmPlayer
 
 
 def _print_bench_table(report) -> None:
@@ -169,6 +170,16 @@ def main(argv: list[str] | None = None) -> int:
     p_live.add_argument("--model", default="")
     p_live.add_argument("--control", action="store_true")
     p_live.add_argument("--no-hud", action="store_true")
+
+    p_talk = sub.add_parser(
+        "talk",
+        help="Hands-free full-duplex Live Voice session (16kHz WinMM mic -> Gemini 4 Live -> 24kHz speakers)",
+    )
+    p_talk.add_argument("--provider", choices=["gemini_live", "qwen_omni"], default="gemini_live")
+    p_talk.add_argument("--ws-url", default=None)
+    p_talk.add_argument("--model", default="")
+    p_talk.add_argument("--control", action="store_true", help="Start in active Control Mode (default Tutor)")
+    p_talk.add_argument("--no-hud", action="store_true")
 
     p_pip = sub.add_parser("pip", help="Launch an app inside an isolated UFO2 PiP background Windows desktop")
     p_pip.add_argument("--app", default="notepad.exe", help="Executable command line to launch in PiP desktop")
@@ -595,6 +606,147 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Live session error: {exc}", file=sys.stderr)
             return 1
         finally:
+            tool_srv.close()
+
+    if args.command == "talk":
+        env = load_env_map()
+        api_key = (
+            env.get("GEMINI_API_KEY", "").strip()
+            if args.provider == "gemini_live"
+            else env.get("QWEN_OMNI_API_KEY", "").strip()
+        ) or None
+        if args.provider == "gemini_live" and not api_key:
+            print("Missing GEMINI_API_KEY in environment or .env.", file=sys.stderr)
+            return 2
+        if WinMmMicRecorder.input_device_count() <= 0:
+            print("No Windows microphone input device detected.", file=sys.stderr)
+            return 2
+
+        ws_url = args.ws_url or (env.get("QWEN_OMNI_WS_URL", "").strip() if args.provider == "qwen_omni" else None) or None
+        cfg = LiveSessionConfig(
+            provider=args.provider,
+            input_mode="voice",
+            speak_audio=True,
+            model=args.model or (env.get("QWEN_OMNI_MODEL", "") if args.provider == "qwen_omni" else ""),
+            api_key=api_key,
+            ws_url=ws_url,
+            voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
+            thinking_level="MINIMAL",
+            proactive_video=True,
+            video_fps=1.0,
+        )
+        mode = ControlMode.CONTROL if args.control else ControlMode.TUTOR
+        tool_srv = HyperDiveMcpServer(control_mode=mode, enable_hud=not args.no_hud, enable_killswitch=True)
+        player: WinMmPcmPlayer | None = None
+        try:
+            player = WinMmPcmPlayer()
+        except Exception:
+            player = None
+
+        in_buf: list[str] = []
+        out_buf: list[str] = []
+
+        def _on_talk_ev(ev) -> None:
+            hud = tool_srv.perception.hud
+            if ev.kind == "input_transcript" and ev.text:
+                in_buf.append(ev.text)
+                if hud is not None:
+                    hud.set_boxes([], banner=f"You: {''.join(in_buf).strip()[-100:]}")
+            elif ev.kind in ("text", "output_transcript") and ev.text:
+                if in_buf:
+                    print(f"\n[You] {''.join(in_buf).strip()}", flush=True)
+                    in_buf.clear()
+                out_buf.append(ev.text)
+                print(ev.text, end="", flush=True)
+                if hud is not None:
+                    hud.set_boxes([], banner=f"HyperDive: {''.join(out_buf).strip()[-110:]}")
+            elif ev.kind == "turn_complete":
+                if in_buf:
+                    print(f"\n[You] {''.join(in_buf).strip()}", flush=True)
+                    in_buf.clear()
+                if out_buf:
+                    print(flush=True)
+                    out_buf.clear()
+            elif ev.kind == "interrupted":
+                out_buf.clear()
+                print("\n[Interrupted — listening]", flush=True)
+                if hud is not None:
+                    hud.set_boxes([], banner="HyperDive: Listening...")
+            elif ev.kind == "tool_call":
+                print(f"\n[tool:{ev.tool_name}] {json.dumps(ev.tool_result)[:160]}", flush=True)
+
+        def _changed_frame():
+            try:
+                fr = tool_srv.perception.capturer.grab(force_fresh=False)
+                return fr.bgra if fr.changed else None
+            except Exception:
+                return None
+
+        adapter = (
+            GeminiLiveAdapter(
+                cfg,
+                epoch_clock=tool_srv.perception.clock,
+                tool_server=tool_srv,
+                audio_player=player,
+            )
+            if args.provider == "gemini_live"
+            else OpenAiRealtimeOmniAdapter(
+                cfg,
+                epoch_clock=tool_srv.perception.clock,
+                tool_server=tool_srv,
+                audio_player=player,
+            )
+        )
+        session = PersistentLiveSession(adapter, frame_provider=_changed_frame, on_event=_on_talk_ev)
+        mic: WinMmMicRecorder | None = None
+        try:
+            session.start(timeout_s=10.0)
+            try:
+                init_frame = tool_srv.perception.capturer.grab(force_fresh=True).bgra
+                if session._loop is not None and session._ws is not None:
+                    asyncio.run_coroutine_threadsafe(adapter.send_video_frame(session._ws, init_frame), session._loop)
+            except Exception:
+                pass
+
+            def _on_mic_chunk(pcm: bytes, rms: float) -> None:
+                if player is not None and player.is_speaking and rms < 0.06:
+                    return
+                session.send_audio_pcm(pcm)
+
+            mic = WinMmMicRecorder(on_chunk=_on_mic_chunk)
+            mic.start()
+            if tool_srv.perception.hud is not None:
+                tool_srv.perception.hud.set_boxes(
+                    [],
+                    banner=f"HyperDive LIVE VOICE ({mode.value.upper()}) · Speak anytime | Esc Esc abort",
+                )
+            print(
+                f"HyperDive Live Voice ACTIVE ({args.provider} | {mode.value.upper()} mode). "
+                "Just speak! (Ctrl+Shift+A toggles Control | Esc Esc flushes audio | Ctrl+C exits)"
+            )
+            last_seen_abort_ep = tool_srv.perception.clock.current
+            while session.connected:
+                ab = tool_srv.perception.clock.last_abort()
+                if ab is not None and ab.reason == AbortReason.DOUBLE_ESC and ab.epoch > last_seen_abort_ep:
+                    last_seen_abort_ep = ab.epoch
+                    if player is not None:
+                        player.reset()
+                    print("\n[Kill-Switch] Flushed AI audio. Keep speaking or press Ctrl+C to exit.", flush=True)
+                time.sleep(0.1)
+            return 0
+        except KeyboardInterrupt:
+            print("\nStopping HyperDive Live Voice...")
+            return 0
+        except Exception as exc:
+            print(f"Live Voice error: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            if mic is not None:
+                mic.stop()
+            session.send_audio_end()
+            session.close()
+            if player is not None:
+                player.close()
             tool_srv.close()
 
     if args.command == "pip":

@@ -117,10 +117,19 @@ def test_ui_security_headers_host_check_csrf_and_key_hygiene(tmp_path: Path) -> 
             assert r_mem_clr.status_code == 200
             assert r_mem_clr.json()["cleared"] is True
 
-            # Macro Recorder, Spotlight & Reflex Guard endpoints enforce CSRF protection.
+            # Macro Recorder, Spotlight, Reflex Guard & Live Voice endpoints enforce CSRF protection.
             assert client.post("/api/record/start", json={}).status_code == 403
             assert client.post("/api/spotlight", json={}).status_code == 403
             assert client.post("/api/reflex", json={"enabled": True}).status_code == 403
+            assert client.post("/api/voice/start", json={}).status_code == 403
+            assert client.post("/api/voice/stop", json={}).status_code == 403
+            r_vstop = client.post(
+                "/api/voice/stop",
+                json={},
+                headers={"X-HyperDive-Token": token},
+            )
+            assert r_vstop.status_code == 200
+            assert r_vstop.json()["active"] is False
             r_rfx = client.post(
                 "/api/reflex",
                 json={"enabled": True, "skip_ads": True, "dismiss_modals": True},
@@ -169,6 +178,8 @@ def test_ui_security_headers_host_check_csrf_and_key_hygiene(tmp_path: Path) -> 
             assert r_state.status_code == 200
             assert secret not in r_state.text
             assert "antigravity" in r_state.json()["mcp_snippets"]
+            assert "voice_live" in r_state.json()
+            assert "devices" in r_state.json()["voice_live"]
 
             # 6. Static JS/CSS served cleanly and contain zero innerHTML/eval XSS sinks.
             r_js = client.get("/app.js")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import httpx
 import numpy as np
 
@@ -12,6 +14,8 @@ from hyperdive.voice import (
     PCM_FRAME_SAMPLES,
     PCM_INPUT_RATE,
     WhisperHttpAsr,
+    WinMmMicRecorder,
+    WinMmPcmPlayer,
     pcm_to_wav_bytes,
 )
 
@@ -114,3 +118,48 @@ def test_whisper_http_asr_sends_valid_wav_and_parses_transcript() -> None:
         assert seen_auth == ["Bearer gsk-test"]
     finally:
         asr.close()
+
+
+def test_winmm_mic_recorder_captures_16khz_pcm_and_cleans_up() -> None:
+    dev_count = WinMmMicRecorder.input_device_count()
+    assert dev_count >= 0
+    if dev_count == 0:
+        return
+
+    chunks: list[tuple[int, float]] = []
+    mic = WinMmMicRecorder(
+        on_chunk=lambda pcm, rms: chunks.append((len(pcm), rms)),
+        chunk_ms=40,
+        ring_buffers=6,
+    )
+    assert not mic.recording
+    try:
+        mic.start()
+        assert mic.recording
+        time.sleep(0.28)
+    finally:
+        mic.stop()
+
+    assert not mic.recording
+    assert mic.chunks_captured >= 2
+    assert len(chunks) >= 2
+    assert all(n > 0 and (n % 2) == 0 for n, _ in chunks)
+    # Idempotent stop must not raise or leak handles.
+    mic.stop()
+
+
+def test_winmm_pcm_player_is_speaking_window() -> None:
+    player: WinMmPcmPlayer | None = None
+    try:
+        player = WinMmPcmPlayer()
+    except OSError:
+        return  # Headless environment without audio output device.
+    try:
+        assert not player.is_speaking
+        silence_20ms = b"\x00\x00" * 480
+        player.play_chunk(silence_20ms)
+        assert player.is_speaking
+        player.reset()
+        assert not player.is_speaking
+    finally:
+        player.close()

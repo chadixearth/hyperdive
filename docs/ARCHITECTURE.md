@@ -48,13 +48,14 @@ flowchart TB
 | `src/hyperdive/memory.py` | Local SQLite **Procedural Skill & App-Landmark Memory** + optional [`gorus`](https://github.com/chadixearth/gorus) semantic bridge |
 | `src/hyperdive/brain.py` | Streaming OpenAI-compatible (incl. Cerebras/Groq) & Anthropic SSE router, TLS prewarm, multipart vision, incremental mid-stream action extraction, and epoch cancellation |
 | `src/hyperdive/agent.py` | End-to-end `AgentLoop` with zero-LLM procedural replay fast-path, streaming action execution, auto-vision grid grounding, and auto-learning |
-| `src/hyperdive/voice.py` | Pure-NumPy `<1 ms` VAD, WinMM instant-flush playback, pluggable ASR, and `<15 ms` voice/chat barge-in |
-| `src/hyperdive/live_omni.py` | Gemini 4 Live (`v1beta`, `thinkingLevel=MINIMAL`, `proactiveVideo`), Qwen3.5-Omni WebSocket adapters, and `PersistentLiveSession` (warm multi-turn WS) |
+| `src/hyperdive/voice.py` | Zero-dependency Windows `winmm.dll` 16 kHz mic streamer (`WinMmMicRecorder`) & 24 kHz instant-flush speaker (`WinMmPcmPlayer`), pure-NumPy `<1 ms` VAD, pluggable ASR, and `<15 ms` voice/chat barge-in |
+| `src/hyperdive/live_omni.py` | Gemini 4 Live (`v1beta`, `thinkingLevel=MINIMAL`, `proactiveVideo`, live PCM audio + gridded video), Qwen3.5-Omni WebSocket adapters, and `PersistentLiveSession` (warm multi-turn WS) |
+| `src/hyperdive/canvas_draw.py` | Safe declarative Pillow vector canvas renderer + Win32 `CF_DIB` clipboard paste for precision drawings in Paint/Figma/Word |
 | `src/hyperdive/recorder.py` | Show-Me-Once low-level Win32 `MacroRecorder` coalescing clicks, double-clicks, typing, and hotkeys into `ProceduralMemory` with privacy scrubbing |
 | `src/hyperdive/reflex.py` | Sub-5ms local `ReflexEngine` & `ReflexGuard` for auto-skipping video ads and dismissing benign modals with top-chrome & `SafetyPolicy` guards |
 | `src/hyperdive/spotlight.py` | Native Win32 `<5 ms` floating Spotlight bar (`Ctrl+Shift+Space`, `WDA_EXCLUDEFROMCAPTURE`) with live memory replay hints |
-| `src/hyperdive/mcp_server.py` | ToS-clean JSON-RPC 2.0 MCP stdio server (`10` tools incl. `inspect_screen`, `recall_memory`, `save_memory`, `replay_memory`) |
-| `src/hyperdive/ui_server.py` | Hardened `127.0.0.1` Companion UI server (strict CSP, Host check, CSRF token, zero `.innerHTML`, masked `.env` editor) |
+| `src/hyperdive/mcp_server.py` | ToS-clean JSON-RPC 2.0 MCP stdio server (`13` tools incl. `inspect_screen`, `draw_on_canvas`, `smart_plan`, `watch_reflex`, `recall_memory`, `save_memory`, `replay_memory`) |
+| `src/hyperdive/ui_server.py` | Hardened `127.0.0.1` Companion UI dock (`460×440`, strict CSP, Host check, CSRF token, `<5 ms` SSE push, hands-free `/api/voice/start|stop`, zero `.innerHTML`, masked `.env` editor) |
 | `src/hyperdive/pip_desktop.py` | UFO2-style isolated Win32 secondary desktop (`CreateDesktopW` + `PrintWindow` preview) |
 
 ## 3. Two-Tier Memory Design

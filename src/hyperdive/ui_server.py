@@ -42,7 +42,7 @@ from hyperdive.protocol import AbortReason, ControlMode, EpochClock
 from hyperdive.recorder import MacroRecorder
 from hyperdive.reflex import ReflexConfig, ReflexEngine, ReflexGuard
 from hyperdive.spotlight import SpotlightBar
-from hyperdive.voice import FullDuplexVoiceController, WinMmPcmPlayer
+from hyperdive.voice import FullDuplexVoiceController, WinMmMicRecorder, WinMmPcmPlayer
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 
@@ -263,6 +263,8 @@ class HyperDiveUiController:
         self._reflex_cfg = ReflexConfig(skip_ads=True, dismiss_modals=True, dismiss_cookies=False)
         self._live_session: PersistentLiveSession | None = None
         self._live_audio_player: WinMmPcmPlayer | None = None
+        self._live_mic: WinMmMicRecorder | None = None
+        self._voice_live_active: bool = False
         self._live_provider_key: str = ""
         self._pip: PipDesktopSession | None = None
         self._last_snapshot: dict[str, Any] = {
@@ -366,6 +368,12 @@ class HyperDiveUiController:
                     "steps": self._recorder.step_count,
                 },
                 "live_connected": bool(self._live_session and self._live_session.connected),
+                "voice_live": {
+                    "active": bool(self._voice_live_active and self._live_mic and self._live_mic.recording),
+                    "level": self._live_mic.level if (self._live_mic and self._live_mic.recording) else 0,
+                    "chunks": self._live_mic.chunks_captured if self._live_mic else 0,
+                    "devices": WinMmMicRecorder.input_device_count(),
+                },
                 "spotlight_ready": bool(self._spotlight is not None),
                 "reflex": (
                     self._reflex_guard.status()
@@ -429,6 +437,10 @@ class HyperDiveUiController:
         target = ControlMode(mode_str.strip().lower())
         with self._lock:
             self._control_mode = target
+            v_srv = getattr(self, "_voice_tool_srv", None)
+        if v_srv is not None:
+            with v_srv._mode_lock:
+                v_srv._control_mode = target
         if self._perception is not None and self._perception.hud is not None:
             self._perception.hud.set_boxes(
                 [],
@@ -451,6 +463,7 @@ class HyperDiveUiController:
 
     def stop_active(self) -> dict[str, Any]:
         evt = self.clock.bump(AbortReason.MANUAL, details="stopped from Companion UI")
+        self.stop_voice_session(quiet=True)
         if self._live_session is not None:
             self._live_session.interrupt("stopped from Companion UI")
             self._live_session.close()
@@ -460,6 +473,187 @@ class HyperDiveUiController:
             self._perception.hud.clear()
         self._push_event("abort", f"Stopped active task (epoch -> {evt.epoch}).")
         return {"epoch": evt.epoch, "stopped": True}
+
+    def start_voice_session(self, provider: str = "gemini_live") -> dict[str, Any]:
+        """Start hands-free full-duplex Live Voice (16kHz WinMM mic -> Gemini 4 Live -> 24kHz speakers + 1FPS screen)."""
+        if self._voice_live_active and self._live_mic is not None and self._live_mic.recording:
+            return {"active": True, "provider": provider}
+
+        env = load_env_map(cwd=self._config.repo_dir)
+        api_key = (
+            env.get("GEMINI_API_KEY", "").strip()
+            if provider == "gemini_live"
+            else env.get("QWEN_OMNI_API_KEY", "").strip()
+        ) or None
+        if provider == "gemini_live" and not api_key:
+            raise RuntimeError("Missing GEMINI_API_KEY in Keys & MCP (.env) for Live Voice.")
+        if WinMmMicRecorder.input_device_count() <= 0:
+            raise RuntimeError("No Windows microphone detected.")
+
+        ws_url = env.get("QWEN_OMNI_WS_URL", "").strip() if provider == "qwen_omni" else None
+        perc = self._ensure_perception()
+        with self._lock:
+            cur_ctrl_mode = self._control_mode
+            self._input_mode = "voice"
+
+        cfg = LiveSessionConfig(
+            provider="gemini_live" if provider == "gemini_live" else "qwen_omni",
+            input_mode="voice",
+            speak_audio=True,
+            api_key=api_key,
+            ws_url=ws_url or None,
+            voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
+            thinking_level="MINIMAL",
+            proactive_video=True,
+            video_fps=1.0,
+        )
+
+        if self._live_audio_player is None:
+            try:
+                self._live_audio_player = WinMmPcmPlayer()
+            except Exception:
+                self._live_audio_player = None
+
+        if self._live_session is not None:
+            self._live_session.close()
+            self._live_session = None
+
+        tool_srv = HyperDiveMcpServer(
+            perception=perc,
+            control_mode=cur_ctrl_mode,
+            enable_hud=False,
+            enable_killswitch=False,
+            memory=self._memory,
+        )
+        # Keep tool_srv synced with live Tutor/Control toggles during voice conversation!
+        self._voice_tool_srv = tool_srv
+
+        in_tx_buf: list[str] = []
+        out_tx_buf: list[str] = []
+
+        def _on_voice_ev(ev) -> None:
+            if ev.kind == "input_transcript" and ev.text:
+                in_tx_buf.append(ev.text)
+                if perc.hud is not None:
+                    perc.hud.set_boxes([], banner=f"You: {''.join(in_tx_buf).strip()[-100:]}")
+            elif ev.kind in ("text", "output_transcript") and ev.text:
+                if in_tx_buf:
+                    self._push_event("voice_in", f"You: {''.join(in_tx_buf).strip()}")
+                    in_tx_buf.clear()
+                out_tx_buf.append(ev.text)
+                if perc.hud is not None:
+                    perc.hud.set_boxes([], banner=f"HyperDive: {''.join(out_tx_buf).strip()[-110:]}")
+            elif ev.kind == "turn_complete":
+                if in_tx_buf:
+                    self._push_event("voice_in", f"You: {''.join(in_tx_buf).strip()}")
+                    in_tx_buf.clear()
+                if out_tx_buf:
+                    self._push_event("turn", f"HyperDive: {''.join(out_tx_buf).strip()}")
+                    out_tx_buf.clear()
+            elif ev.kind == "interrupted":
+                out_tx_buf.clear()
+                if perc.hud is not None:
+                    perc.hud.set_boxes([], banner="HyperDive: Listening...")
+            elif ev.kind == "tool_call":
+                res = ev.tool_result or {}
+                summary = (
+                    f"Voice tool {ev.tool_name}: "
+                    f"{', '.join(o.get('detail', o.get('op', '')) for o in (res.get('outcomes') or [])[:5]) or res.get('halted_reason') or res.get('error') or json.dumps(res)[:100]}"
+                )
+                if perc.hud is not None:
+                    perc.hud.set_boxes([], banner=f"HyperDive · {summary[:100]}")
+                self._push_event("turn", summary)
+
+        def _changed_frame():
+            try:
+                fr = perc.capturer.grab(force_fresh=False)
+                return fr.bgra if fr.changed else None
+            except Exception:
+                return None
+
+        adapter = (
+            GeminiLiveAdapter(
+                cfg,
+                epoch_clock=perc.clock,
+                tool_server=tool_srv,
+                audio_player=self._live_audio_player,
+            )
+            if cfg.provider == "gemini_live"
+            else OpenAiRealtimeOmniAdapter(
+                cfg,
+                epoch_clock=perc.clock,
+                tool_server=tool_srv,
+                audio_player=self._live_audio_player,
+            )
+        )
+        session = PersistentLiveSession(
+            adapter,
+            frame_provider=_changed_frame,
+            on_event=_on_voice_ev,
+        )
+        session.start(timeout_s=10.0)
+        self._live_session = session
+        self._live_provider_key = f"voice:{cfg.provider}:{cur_ctrl_mode.value}"
+
+        # Send initial screen frame so Gemini sees your desktop the instant you start talking!
+        try:
+            init_frame = perc.capturer.grab(force_fresh=True).bgra
+            if session._loop is not None and session._ws is not None:
+                import asyncio
+                asyncio.run_coroutine_threadsafe(adapter.send_video_frame(session._ws, init_frame), session._loop)
+        except Exception:
+            pass
+
+        voice_start_epoch = perc.clock.current
+
+        def _on_mic_chunk(pcm: bytes, rms: float) -> None:
+            # Double-Esc hardware kill-switch immediately silences AI playback and mutes mic.
+            last_ab = perc.clock.last_abort()
+            if (
+                last_ab is not None
+                and last_ab.reason == AbortReason.DOUBLE_ESC
+                and last_ab.epoch > voice_start_epoch
+            ):
+                if self._live_audio_player is not None:
+                    self._live_audio_player.reset()
+                threading.Thread(
+                    target=self.stop_voice_session,
+                    name="hyperdive-voice-kill",
+                    daemon=True,
+                ).start()
+                return
+            # Soft echo gate while laptop speaker is outputting AI voice (headphones bypass easily).
+            if self._live_audio_player is not None and self._live_audio_player.is_speaking and rms < 0.06:
+                return
+            session.send_audio_pcm(pcm)
+
+        mic = WinMmMicRecorder(on_chunk=_on_mic_chunk)
+        try:
+            mic.start()
+        except Exception:
+            session.close()
+            self._live_session = None
+            self._live_provider_key = ""
+            raise
+        self._live_mic = mic
+        self._voice_live_active = True
+        if perc.hud is not None:
+            perc.hud.set_boxes([], banner=f"HyperDive LIVE VOICE ({cur_ctrl_mode.value.upper()}) · Speak anytime | Esc Esc abort")
+        self._push_event("voice", f"Full-duplex Live Voice ACTIVE ({cur_ctrl_mode.value.upper()} mode) — just speak!")
+        return {"active": True, "provider": cfg.provider, "mode": cur_ctrl_mode.value}
+
+    def stop_voice_session(self, *, quiet: bool = False) -> dict[str, Any]:
+        self._voice_live_active = False
+        if self._live_mic is not None:
+            self._live_mic.stop()
+            self._live_mic = None
+        if self._live_session is not None:
+            self._live_session.send_audio_end()
+        if not quiet:
+            if self._perception is not None and self._perception.hud is not None:
+                self._perception.hud.clear()
+            self._push_event("voice", "Live Voice microphone muted.")
+        return {"active": False}
 
     def start_recording(self) -> dict[str, Any]:
         if self._recorder.recording:
@@ -839,7 +1033,19 @@ class HyperDiveUiController:
                     return None
 
             try:
-                if self._live_session is None or not self._live_session.connected or self._live_provider_key != session_key:
+                reuse_voice_ws = bool(
+                    self._voice_live_active
+                    and self._live_session is not None
+                    and self._live_session.connected
+                    and self._live_provider_key.startswith(f"voice:{cfg.provider}:")
+                )
+                if not reuse_voice_ws and (
+                    self._live_session is None
+                    or not self._live_session.connected
+                    or self._live_provider_key != session_key
+                ):
+                    if self._voice_live_active:
+                        self.stop_voice_session(quiet=True)
                     if self._live_session is not None:
                         self._live_session.close()
                     if speak_out and self._live_audio_player is None:
@@ -897,6 +1103,7 @@ class HyperDiveUiController:
 
     def close(self) -> None:
         self.notify_shutdown()
+        self.stop_voice_session(quiet=True)
         self.stop_pip()
         if self._reflex_guard is not None:
             self._reflex_guard.stop()
@@ -1169,6 +1376,15 @@ class HyperDiveUiServer:
                             dismiss_cookies=bool(body.get("dismiss_cookies", False)),
                         )
                         self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/voice/start":
+                        res = parent.controller.start_voice_session(
+                            provider=str(body.get("provider", "gemini_live")),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/voice/stop":
+                        self._send_json(HTTPStatus.OK, parent.controller.stop_voice_session())
                         return
                     if path == "/api/run":
                         res = parent.controller.start_run(

@@ -683,7 +683,13 @@ class OpenAiRealtimeOmniAdapter:
             b64 = msg.get("delta")
             if b64:
                 pcm = base64.b64decode(b64)
-                self.playback.enqueue(pcm)
+                if self.config.input_mode == "voice" or self.config.speak_audio:
+                    self.playback.enqueue(pcm)
+                    if self.audio_player is not None:
+                        try:
+                            self.audio_player.play_chunk(pcm)
+                        except Exception:
+                            pass
                 events.append(self._emit(LiveEvent(kind="audio", audio_pcm=pcm, epoch=self.clock.current)))
 
         elif mtype == "response.function_call_arguments.done":
@@ -947,6 +953,31 @@ class PersistentLiveSession:
 
             fut = asyncio.run_coroutine_threadsafe(_send_and_wait(), self._loop)
             return fut.result(timeout=timeout_s + 2.0)
+
+    def send_audio_pcm(self, pcm_16k_mono: bytes) -> bool:
+        """Non-blocking fire-and-forget 16kHz PCM mic chunk push onto the open Live WebSocket."""
+        loop = self._loop
+        ws = self._ws
+        if not self.connected or loop is None or loop.is_closed() or ws is None or not pcm_16k_mono:
+            return False
+        try:
+            asyncio.run_coroutine_threadsafe(self.adapter.send_audio_pcm(ws, pcm_16k_mono), loop)
+            return True
+        except Exception:
+            return False
+
+    def send_audio_end(self) -> bool:
+        loop = self._loop
+        ws = self._ws
+        if not self.connected or loop is None or loop.is_closed() or ws is None:
+            return False
+        if isinstance(self.adapter, GeminiLiveAdapter):
+            try:
+                asyncio.run_coroutine_threadsafe(self.adapter.send_audio_end(ws), loop)
+                return True
+            except Exception:
+                return False
+        return False
 
     def interrupt(self, reason: str = "chat_barge_in") -> int:
         """Immediately bump EpochClock, flush audio playback, and wake any active wait (<1ms)."""

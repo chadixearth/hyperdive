@@ -15,6 +15,7 @@
     panelTools: document.getElementById("panel-tools"),
     panelConnections: document.getElementById("panel-connections"),
     modeBadge: document.getElementById("mode-badge"),
+    btnMicToggle: document.getElementById("btn-mic-toggle"),
     btnModeToggle: document.getElementById("btn-mode-toggle"),
     btnStop: document.getElementById("btn-stop"),
     runStatusBadge: document.getElementById("run-status-badge"),
@@ -181,9 +182,23 @@
     els.modeBadge.className = isControl ? "badge badge-yellow" : "badge badge-green";
     els.btnModeToggle.textContent = isControl ? "Tutor" : "Control";
 
-    els.runStatusBadge.textContent = state.running ? "RUNNING" : "IDLE";
-    els.runStatusBadge.className = state.running ? "badge badge-blue" : "badge badge-neutral";
+    els.runStatusBadge.textContent = state.running
+      ? "RUNNING"
+      : state.voice_live && state.voice_live.active
+      ? "MIC LIVE"
+      : "IDLE";
+    els.runStatusBadge.className = state.running
+      ? "badge badge-blue"
+      : state.voice_live && state.voice_live.active
+      ? "badge badge-red"
+      : "badge badge-neutral";
     els.btnRun.disabled = Boolean(state.running);
+
+    const vl = state.voice_live || { active: false, level: 0 };
+    if (els.btnMicToggle) {
+      els.btnMicToggle.textContent = vl.active ? "Mute Mic" : "Talk (Mic)";
+      els.btnMicToggle.className = vl.active ? "btn-danger btn-sm" : "btn-secondary btn-sm";
+    }
 
     els.epochPill.textContent = `EPOCH ${state.epoch}`;
 
@@ -274,6 +289,25 @@
     chip.addEventListener("click", () => {
       els.goalInput.value = chip.dataset.goal || "";
       els.goalInput.focus();
+    });
+  }
+
+  if (els.btnMicToggle) {
+    els.btnMicToggle.addEventListener("click", async () => {
+      const isLive = Boolean(latestState && latestState.voice_live && latestState.voice_live.active);
+      els.runError.hidden = true;
+      try {
+        if (isLive) {
+          await apiPost("/api/voice/stop", {});
+        } else {
+          const prov = els.providerSelect.value === "qwen_omni" ? "qwen_omni" : "gemini_live";
+          await apiPost("/api/voice/start", { provider: prov });
+        }
+        await pollState();
+      } catch (err) {
+        els.runError.textContent = String(err.message || err);
+        els.runError.hidden = false;
+      }
     });
   }
 
