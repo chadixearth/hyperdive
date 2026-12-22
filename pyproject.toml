@@ -1,0 +1,38 @@
+[project]
+name = "hyperdive"
+version = "0.1.0"
+description = "Open-Skydive (HyperDive) — Sub-Second Windows Desktop Computer-Use Perception, HUD & Safety Core"
+readme = "OPEN_SKYDIVE_BLUEPRINT.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "comtypes>=1.4.8",
+    "dxcam[winrt]>=0.3.0",
+    "numpy>=2.0.0",
+    "winrt-runtime>=2.3.0",
+    "winrt-Windows.Foundation>=2.3.0",
+    "winrt-Windows.Foundation.Collections>=2.3.0",
+    "winrt-Windows.Globalization>=2.3.0",
+    "winrt-Windows.Graphics.Imaging>=2.3.0",
+    "winrt-Windows.Media.Ocr>=2.3.0",
+    "winrt-Windows.Security.Cryptography>=2.3.0",
+    "winrt-Windows.Storage.Streams>=2.3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+hyperdive = "hyperdive.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hyperdive"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
