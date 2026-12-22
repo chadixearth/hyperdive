@@ -42,7 +42,7 @@
           <div class="card-head">
             <div>
               <h2 class="section-title">Desktop Task</h2>
-              <p class="muted">Default startup highlights targets without moving your mouse. Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> to toggle Control, or <kbd>Esc</kbd> <kbd>Esc</kbd> to abort.</p>
+              <p class="muted">Default startup highlights targets without moving your mouse. Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> to toggle Control, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Space</kbd> for Spotlight, or <kbd>Esc</kbd> <kbd>Esc</kbd> to abort.</p>
             </div>
             <span id="run-status-badge" class="badge badge-neutral">IDLE</span>
           </div>
@@ -63,8 +63,9 @@
                 <select id="provider-select" class="select-input">
                   <option value="auto">Auto (configured)</option>
                   <option value="deepseek">DeepSeek</option>
-                  <option value="gemini">Gemini</option>
-                  <option value="groq">Groq</option>
+                  <option value="gemini">Gemini (Vision + Fast)</option>
+                  <option value="groq">Groq (Ultra-Fast)</option>
+                  <option value="cerebras">Cerebras (Ultra-Fast)</option>
                   <option value="openrouter">OpenRouter</option>
                   <option value="anthropic">Anthropic Claude</option>
                   <option value="openai">OpenAI</option>
@@ -150,7 +151,22 @@
             <div class="quick-actions">
               <button type="button" id="btn-snapshot" class="btn-secondary full-width">Capture Screen Snapshot</button>
               <button type="button" id="btn-clear-hud" class="btn-secondary full-width">Clear HUD Highlights</button>
+              <button type="button" id="btn-spotlight" class="btn-secondary full-width">Open Spotlight Bar (Ctrl+Shift+Space)</button>
               <button type="button" id="btn-clear-memory" class="btn-secondary full-width">Clear Learned Memory</button>
+            </div>
+
+            <div class="pip-section">
+              <div class="card-head pip-head">
+                <h3 class="section-title">Show-Me-Once Macro</h3>
+                <span id="rec-badge" class="badge badge-neutral">READY</span>
+              </div>
+              <p class="muted">Demonstrate a workflow once to replay it in ~15ms with 0 LLM calls.</p>
+              <div class="pip-controls">
+                <label for="rec-goal-input" class="sr-only">Skill name</label>
+                <input id="rec-goal-input" type="text" class="text-input pip-input" placeholder="Skill name (e.g., Daily report)" />
+                <button type="button" id="btn-rec-toggle" class="btn-secondary">Record</button>
+              </div>
+              <p id="rec-meta" class="mono-meta"></p>
             </div>
 
             <div class="pip-section">
@@ -217,6 +233,7 @@
                   <option value="DEEPSEEK_API_KEY">DEEPSEEK_API_KEY</option>
                   <option value="GEMINI_API_KEY">GEMINI_API_KEY</option>
                   <option value="GROQ_API_KEY">GROQ_API_KEY</option>
+                  <option value="CEREBRAS_API_KEY">CEREBRAS_API_KEY</option>
                   <option value="OPENROUTER_API_KEY">OPENROUTER_API_KEY</option>
                   <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
                   <option value="OPENAI_API_KEY">OPENAI_API_KEY</option>

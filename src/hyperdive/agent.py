@@ -7,12 +7,13 @@ import threading
 import time
 
 from hyperdive.brain import BrainResponse, BrainRouter, BrainTier
+from hyperdive.capture import encode_visual_crop
 from hyperdive.engine import PerceptionEngine
-from hyperdive.executor import BatchExecutionResult, SpeculativeExecutor
+from hyperdive.executor import BatchExecutionResult, SpeculativeExecutor, StepOutcome
 from hyperdive.input_os import InputDriver, Win32InputDriver
 from hyperdive.memory import ProceduralMemory, RecordedStep
 from hyperdive.policy import ConfirmCallback, SafetyPolicy, native_confirm_dialog
-from hyperdive.protocol import ActionOp, ControlMode, UiNode
+from hyperdive.protocol import ActionBatch, ActionOp, ActionStep, BatchPreconditions, ControlMode, UiNode
 
 
 @dataclass(slots=True)
@@ -55,6 +56,8 @@ class AgentLoop:
         get_active_window=None,
         memory: ProceduralMemory | None = None,
         enable_memory: bool = True,
+        streaming_exec: bool = True,
+        auto_vision: bool = True,
     ) -> None:
         self._owns_perception = perception is None
         self.perception = perception or PerceptionEngine(
@@ -63,6 +66,8 @@ class AgentLoop:
             enable_ocr=True,
         )
         self.brain = brain
+        self.streaming_exec = streaming_exec
+        self.auto_vision = auto_vision
         self._owns_memory = memory is None and enable_memory
         self.memory: ProceduralMemory | None = (
             memory if memory is not None else (ProceduralMemory() if enable_memory else None)
@@ -258,12 +263,91 @@ class AgentLoop:
                 else None
             )
 
+            # Native hybrid vision grounding: auto-attach cropped pixel-grid JPEG when UIA is sparse
+            # (2D games, Canvas, Figma, Electron canvases) or after a failure, on vision-capable providers.
+            visual_b64: str | None = None
+            uia_cnt = getattr(step, "uia_node_count", len(step.delta.added))
+            step_frame = getattr(step, "frame", None)
+            if (
+                self.auto_vision
+                and self.brain.provider.supports_vision
+                and (uia_cnt < 3 or consecutive_failures >= 1)
+                and step_frame is not None
+                and getattr(step_frame, "bgra", None) is not None
+            ):
+                visual_b64, _vw, _vh = encode_visual_crop(
+                    step_frame.bgra,
+                    step.delta.active_window.rect,
+                    grid=True,
+                    grid_step=150,
+                    quality=72,
+                )
+
+            win_hwnd = step.delta.active_window.hwnd
+            pre_ver = (
+                self.perception.uia._events.version_for(win_hwnd)
+                if (self.perception.uia._events is not None and win_hwnd)
+                else -1
+            )
+
+            def _ui_changed() -> bool:
+                if self.perception.uia._events is not None and win_hwnd:
+                    return self.perception.uia._events.version_for(win_hwnd) != pre_ver
+                return False
+
+            # Streaming incremental action execution: fire each parsed action as its JSON closes
+            # while still enforcing EpochClock, SafetyPolicy, Tutor Mode, and Confirm Gate.
+            streamed_outcomes: list[StepOutcome] = []
+            streamed_steps_count = 0
+            stream_halted_reason = ""
+            stream_exec_ms = 0.0
+
+            def _on_streamed_action(act_step: ActionStep, act_idx: int) -> None:
+                nonlocal streamed_steps_count, stream_halted_reason, stream_exec_ms
+                if stream_halted_reason:
+                    return
+                if act_step.op in (ActionOp.DONE, ActionOp.ASK_USER):
+                    return
+                single_batch = ActionBatch(
+                    epoch=turn_epoch,
+                    mode="act",
+                    speech="",
+                    preconditions=BatchPreconditions(
+                        exe=None if act_step.op == ActionOp.OPEN_APP else (step.delta.active_window.exe or None),
+                        require_ids=(act_step.id,) if act_step.id is not None else (),
+                    ),
+                    actions=(act_step,),
+                )
+                sub_res = self.executor.execute_batch(
+                    single_batch,
+                    node_map=self._node_map,
+                    active_window=step.delta.active_window,
+                    control_mode=self.control_mode,
+                    wait_for_change_fn=_ui_changed,
+                )
+                stream_exec_ms += sub_res.total_ms
+                streamed_steps_count += 1
+                for o in sub_res.outcomes:
+                    streamed_outcomes.append(
+                        StepOutcome(
+                            index=act_idx,
+                            op=o.op,
+                            status=o.status,
+                            elapsed_ms=o.elapsed_ms,
+                            detail=o.detail,
+                        )
+                    )
+                if not sub_res.completed:
+                    stream_halted_reason = sub_res.halted_reason
+
             resp: BrainResponse = self.brain.plan_batch(
                 goal=goal,
                 delta=step.delta,
                 history=history,
                 node_hashes=node_hashes,
                 memory_hints=memory_hints or None,
+                visual_b64_jpeg=visual_b64,
+                on_action_ready=_on_streamed_action if self.streaming_exec else None,
                 tier=tier,
                 consecutive_failures=consecutive_failures,
             )
@@ -370,25 +454,62 @@ class AgentLoop:
                     final_message=batch.speech or "User input requested.",
                 )
 
-            win_hwnd = step.delta.active_window.hwnd
-            pre_ver = (
-                self.perception.uia._events.version_for(win_hwnd)
-                if (self.perception.uia._events is not None and win_hwnd)
-                else -1
-            )
-
-            def _ui_changed() -> bool:
-                if self.perception.uia._events is not None and win_hwnd:
-                    return self.perception.uia._events.version_for(win_hwnd) != pre_ver
-                return False
-
-            exec_res = self.executor.execute_batch(
-                batch,
-                node_map=self._node_map,
-                active_window=step.delta.active_window,
-                control_mode=self.control_mode,
-                wait_for_change_fn=_ui_changed,
-            )
+            if streamed_steps_count > 0:
+                # Merge already-streamed actions and execute any remaining tail steps (zero duplicates).
+                rem_actions = batch.actions[streamed_steps_count:]
+                if stream_halted_reason or not rem_actions:
+                    exec_res = BatchExecutionResult(
+                        epoch=batch.epoch,
+                        completed=not bool(stream_halted_reason),
+                        precondition_ok=True,
+                        precondition_ms=0.0,
+                        total_ms=stream_exec_ms,
+                        halted_reason=stream_halted_reason,
+                        outcomes=streamed_outcomes,
+                    )
+                else:
+                    tail_batch = ActionBatch(
+                        epoch=batch.epoch,
+                        mode=batch.mode,
+                        speech=batch.speech,
+                        preconditions=BatchPreconditions(),
+                        actions=rem_actions,
+                    )
+                    tail_res = self.executor.execute_batch(
+                        tail_batch,
+                        node_map=self._node_map,
+                        active_window=step.delta.active_window,
+                        control_mode=self.control_mode,
+                        wait_for_change_fn=_ui_changed,
+                    )
+                    merged_outcomes = list(streamed_outcomes)
+                    for offset, o in enumerate(tail_res.outcomes):
+                        merged_outcomes.append(
+                            StepOutcome(
+                                index=streamed_steps_count + offset,
+                                op=o.op,
+                                status=o.status,
+                                elapsed_ms=o.elapsed_ms,
+                                detail=o.detail,
+                            )
+                        )
+                    exec_res = BatchExecutionResult(
+                        epoch=batch.epoch,
+                        completed=tail_res.completed,
+                        precondition_ok=tail_res.precondition_ok,
+                        precondition_ms=tail_res.precondition_ms,
+                        total_ms=stream_exec_ms + tail_res.total_ms,
+                        halted_reason=tail_res.halted_reason,
+                        outcomes=merged_outcomes,
+                    )
+            else:
+                exec_res = self.executor.execute_batch(
+                    batch,
+                    node_map=self._node_map,
+                    active_window=step.delta.active_window,
+                    control_mode=self.control_mode,
+                    wait_for_change_fn=_ui_changed,
+                )
             turns.append(
                 TurnRecord(
                     turn=turn,

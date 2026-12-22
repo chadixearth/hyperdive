@@ -35,7 +35,12 @@
     metaMemory: document.getElementById("meta-memory"),
     btnSnapshot: document.getElementById("btn-snapshot"),
     btnClearHud: document.getElementById("btn-clear-hud"),
+    btnSpotlight: document.getElementById("btn-spotlight"),
     btnClearMemory: document.getElementById("btn-clear-memory"),
+    recBadge: document.getElementById("rec-badge"),
+    recGoalInput: document.getElementById("rec-goal-input"),
+    btnRecToggle: document.getElementById("btn-rec-toggle"),
+    recMeta: document.getElementById("rec-meta"),
     pipBadge: document.getElementById("pip-badge"),
     pipAppInput: document.getElementById("pip-app-input"),
     btnPipStart: document.getElementById("btn-pip-start"),
@@ -190,6 +195,13 @@
       els.metaMemory.textContent = `${memStats.skills ?? 0} skills · ${memStats.anchors ?? 0} anchors`;
     }
 
+    const rec = state.recording || { active: false, steps: 0 };
+    if (els.recBadge && els.btnRecToggle) {
+      els.recBadge.textContent = rec.active ? `REC · ${rec.steps}` : "READY";
+      els.recBadge.className = rec.active ? "badge badge-red" : "badge badge-neutral";
+      els.btnRecToggle.textContent = rec.active ? "Save Macro" : "Record";
+    }
+
     if (state.input_mode && els.inputModeSelect.value !== state.input_mode) {
       els.inputModeSelect.value = state.input_mode;
     }
@@ -271,6 +283,33 @@
     els.btnClearMemory.addEventListener("click", async () => {
       await apiPost("/api/memory/delete", { clear_all: true });
       await pollState();
+    });
+  }
+
+  if (els.btnSpotlight) {
+    els.btnSpotlight.addEventListener("click", async () => {
+      await apiPost("/api/spotlight", {});
+    });
+  }
+
+  if (els.btnRecToggle) {
+    els.btnRecToggle.addEventListener("click", async () => {
+      const isRec = Boolean(latestState && latestState.recording && latestState.recording.active);
+      try {
+        if (isRec) {
+          const res = await apiPost("/api/record/stop", { goal: (els.recGoalInput && els.recGoalInput.value) || "" });
+          if (els.recMeta) {
+            els.recMeta.textContent = res.saved && res.skill ? `Saved '${res.skill.goal}'` : "No steps recorded";
+          }
+          if (res.saved && els.recGoalInput) els.recGoalInput.value = "";
+        } else {
+          await apiPost("/api/record/start", {});
+          if (els.recMeta) els.recMeta.textContent = "Recording clicks & keys...";
+        }
+        await pollState();
+      } catch (err) {
+        if (els.recMeta) els.recMeta.textContent = String(err.message || err);
+      }
     });
   }
 

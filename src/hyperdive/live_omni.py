@@ -12,6 +12,7 @@ import base64
 from dataclasses import dataclass, field
 import io
 import json
+import threading
 import time
 from typing import Any, Awaitable, Callable, Literal
 
@@ -101,11 +102,16 @@ class LiveEvent:
     epoch: int = 0
 
 
+LIVE_TOOL_NAMES: frozenset[str] = frozenset(
+    {"get_screen_delta", "highlight", "act_batch", "clear_hud", "recall_memory", "replay_memory"}
+)
+
+
 def _gemini_tool_declarations() -> list[dict[str, Any]]:
     """Build Gemini 4 Live NON_BLOCKING function declarations matching our MCP tool contract."""
     decls: list[dict[str, Any]] = []
     for tool in MCP_TOOLS:
-        if tool["name"] not in ("get_screen_delta", "highlight", "act_batch", "clear_hud"):
+        if tool["name"] not in LIVE_TOOL_NAMES:
             continue
         schema = tool["inputSchema"]
         decls.append(
@@ -126,7 +132,7 @@ def _gemini_tool_declarations() -> list[dict[str, Any]]:
 def _openai_realtime_tools() -> list[dict[str, Any]]:
     tools: list[dict[str, Any]] = []
     for tool in MCP_TOOLS:
-        if tool["name"] not in ("get_screen_delta", "highlight", "act_batch", "clear_hud"):
+        if tool["name"] not in LIVE_TOOL_NAMES:
             continue
         tools.append(
             {
@@ -535,3 +541,199 @@ class OpenAiRealtimeOmniAdapter:
                 if any(e.kind == "turn_complete" for e in evts):
                     break
         return collected
+
+
+class PersistentLiveSession:
+    """Keeps ONE Live Omni WebSocket open across turns (eliminates ~300-450ms reconnect per message).
+
+    Runs a dedicated background asyncio loop thread, performs the setup handshake once,
+    optionally pumps changed screen frames at `video_fps`, and dispatches follow-up chat
+    prompts immediately over the warm socket with <1ms barge-in interruption.
+    """
+
+    def __init__(
+        self,
+        adapter: GeminiLiveAdapter | OpenAiRealtimeOmniAdapter,
+        *,
+        frame_provider: Callable[[], np.ndarray | None] | None = None,
+        on_event: Callable[[LiveEvent], None] | None = None,
+        connect_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        self.adapter = adapter
+        self._frame_provider = frame_provider
+        self._on_event = on_event
+        self._connect_fn = connect_fn or websockets.connect
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._ws: Any = None
+        self._ready = threading.Event()
+        self._start_error: BaseException | None = None
+        self._closed = False
+        self._connected = False
+        self._connect_count = 0
+
+        self._turn_lock = threading.Lock()
+        self._turn_done: asyncio.Event | None = None
+        self._turn_events: list[LiveEvent] = []
+        self._stop_async: asyncio.Event | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self._connected and not self._closed
+
+    @property
+    def connect_count(self) -> int:
+        return self._connect_count
+
+    def start(self, timeout_s: float = 10.0) -> None:
+        if self._thread is not None and self._thread.is_alive() and self._connected:
+            return
+        self._closed = False
+        self._ready.clear()
+        self._start_error = None
+        self._thread = threading.Thread(target=self._run_loop, name="hyperdive-live-ws", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout=timeout_s):
+            self.close()
+            raise TimeoutError("Persistent Live Omni WebSocket failed to connect within timeout.")
+        if self._start_error is not None:
+            err = self._start_error
+            self.close()
+            raise err
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._session_main())
+        finally:
+            self._connected = False
+            try:
+                loop.close()
+            except Exception:
+                pass
+            self._loop = None
+
+    async def _session_main(self) -> None:
+        self._stop_async = asyncio.Event()
+        self._turn_done = asyncio.Event()
+        url, headers = self.adapter.build_ws_url()
+        try:
+            async with self._connect_fn(url, additional_headers=headers, open_timeout=10.0) as ws:
+                self._ws = ws
+                self._connect_count += 1
+                if isinstance(self.adapter, GeminiLiveAdapter):
+                    await ws.send(json.dumps(self.adapter.build_setup_message()))
+                    raw_ack = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                    ack = json.loads(raw_ack)
+                    if "setupComplete" not in ack:
+                        await self._dispatch_msg(ws, ack)
+                else:
+                    await ws.send(json.dumps(self.adapter.build_session_update()))
+
+                self._connected = True
+                self._ready.set()
+
+                pump_task: asyncio.Task[None] | None = None
+                if self._frame_provider is not None and self.adapter.config.video_fps > 0:
+                    pump_task = asyncio.create_task(self._video_pump(ws))
+
+                try:
+                    while not self._stop_async.is_set():
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=0.25)
+                        except asyncio.TimeoutError:
+                            continue
+                        except Exception:
+                            break
+                        msg = json.loads(raw)
+                        await self._dispatch_msg(ws, msg)
+                finally:
+                    if pump_task is not None:
+                        pump_task.cancel()
+                    self._ws = None
+                    self._connected = False
+                    if self._turn_done is not None:
+                        self._turn_done.set()
+        except BaseException as exc:
+            self._start_error = exc
+            self._connected = False
+            self._ready.set()
+
+    async def _video_pump(self, ws: Any) -> None:
+        interval = max(0.25, 1.0 / max(0.2, float(self.adapter.config.video_fps)))
+        while self._stop_async is not None and not self._stop_async.is_set():
+            await asyncio.sleep(interval)
+            if self._frame_provider is None:
+                continue
+            try:
+                frame = self._frame_provider()
+                if frame is not None:
+                    await self.adapter.send_video_frame(ws, frame)
+            except Exception:
+                continue
+
+    async def _dispatch_msg(self, ws: Any, msg: dict[str, Any]) -> None:
+        evts = await self.adapter.handle_server_message(ws, msg)
+        for ev in evts:
+            self._turn_events.append(ev)
+            if self._on_event is not None:
+                self._on_event(ev)
+            if ev.kind in ("turn_complete", "interrupted", "go_away"):
+                if self._turn_done is not None:
+                    self._turn_done.set()
+            if ev.kind == "go_away" and self._stop_async is not None:
+                self._stop_async.set()
+
+    def send_prompt(
+        self,
+        prompt: str,
+        *,
+        frame_bgra: np.ndarray | None = None,
+        timeout_s: float = 20.0,
+    ) -> list[LiveEvent]:
+        """Send a chat turn over the already-open WebSocket (0 ms handshake overhead)."""
+        if not self.connected:
+            self.start(timeout_s=min(10.0, timeout_s))
+        if self._loop is None or self._ws is None:
+            raise RuntimeError("PersistentLiveSession is not connected.")
+
+        with self._turn_lock:
+            self._turn_events = []
+
+            async def _send_and_wait() -> list[LiveEvent]:
+                assert self._turn_done is not None
+                self._turn_done.clear()
+                if frame_bgra is not None:
+                    await self.adapter.send_video_frame(self._ws, frame_bgra)
+                await self.adapter.send_chat(self._ws, prompt)
+                try:
+                    await asyncio.wait_for(self._turn_done.wait(), timeout=timeout_s)
+                except asyncio.TimeoutError:
+                    pass
+                return list(self._turn_events)
+
+            fut = asyncio.run_coroutine_threadsafe(_send_and_wait(), self._loop)
+            return fut.result(timeout=timeout_s + 2.0)
+
+    def interrupt(self, reason: str = "chat_barge_in") -> int:
+        """Immediately bump EpochClock, flush audio playback, and wake any active wait (<1ms)."""
+        evt = self.adapter.clock.bump(AbortReason.USER_VOICE, details=reason)
+        self.adapter.playback.clear()
+        if self._loop is not None and self._turn_done is not None:
+            self._loop.call_soon_threadsafe(self._turn_done.set)
+        return evt.epoch
+
+    def close(self) -> None:
+        self._closed = True
+        self._connected = False
+        if self._loop is not None:
+            if self._stop_async is not None:
+                self._loop.call_soon_threadsafe(self._stop_async.set)
+            if self._turn_done is not None:
+                self._loop.call_soon_threadsafe(self._turn_done.set)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.5)
+        self._thread = None

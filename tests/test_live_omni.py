@@ -14,6 +14,7 @@ from hyperdive.live_omni import (
     GeminiLiveAdapter,
     LiveSessionConfig,
     OpenAiRealtimeOmniAdapter,
+    PersistentLiveSession,
     encode_frame_jpeg,
 )
 from hyperdive.mcp_server import HyperDiveMcpServer
@@ -230,3 +231,77 @@ def test_qwen_omni_realtime_adapter_websocket_flow() -> None:
         assert any(e.kind == "turn_complete" for e in events)
 
     asyncio.run(_run())
+
+
+def test_persistent_live_session_reuses_single_websocket_across_turns() -> None:
+    import threading
+
+    turn_counter = {"n": 0}
+
+    async def mock_gemini_persistent(ws) -> None:
+        setup = json.loads(await ws.recv())
+        assert "setup" in setup
+        await ws.send(json.dumps({"setupComplete": {}}))
+        async for raw in ws:
+            msg = json.loads(raw)
+            ri = msg.get("realtimeInput") or {}
+            if "text" in ri:
+                turn_counter["n"] += 1
+                await ws.send(
+                    json.dumps(
+                        {
+                            "serverContent": {
+                                "modelTurn": {"parts": [{"text": f"Reply #{turn_counter['n']}: {ri['text']}"}]},
+                                "turnComplete": True,
+                            }
+                        }
+                    )
+                )
+
+    async def _start_server():
+        srv = await websockets.serve(mock_gemini_persistent, "127.0.0.1", 0)
+        return srv, srv.sockets[0].getsockname()[1]
+
+    srv_loop = asyncio.new_event_loop()
+    srv_ready = threading.Event()
+    srv_holder: dict = {}
+
+    def _run_srv() -> None:
+        asyncio.set_event_loop(srv_loop)
+        srv, port = srv_loop.run_until_complete(_start_server())
+        srv_holder["srv"] = srv
+        srv_holder["port"] = port
+        srv_ready.set()
+        srv_loop.run_forever()
+
+    t = threading.Thread(target=_run_srv, daemon=True)
+    t.start()
+    assert srv_ready.wait(timeout=3.0)
+
+    clock = EpochClock(initial=1)
+    cfg = LiveSessionConfig(
+        provider="gemini_live",
+        input_mode="chat",
+        ws_url=f"ws://127.0.0.1:{srv_holder['port']}",
+    )
+    adapter = GeminiLiveAdapter(cfg, epoch_clock=clock)
+    session = PersistentLiveSession(adapter)
+    try:
+        session.start(timeout_s=5.0)
+        ev1 = session.send_prompt("First prompt")
+        ev2 = session.send_prompt("Second prompt")
+        assert session.connect_count == 1  # Zero reconnects between turns!
+        assert "Reply #1: First prompt" in "".join(e.text for e in ev1 if e.kind == "text")
+        assert "Reply #2: Second prompt" in "".join(e.text for e in ev2 if e.kind == "text")
+        new_ep = session.interrupt("barge_in")
+        assert new_ep == 2
+    finally:
+        session.close()
+        async def _shutdown_srv() -> None:
+            srv_holder["srv"].close()
+            await srv_holder["srv"].wait_closed()
+
+        fut = asyncio.run_coroutine_threadsafe(_shutdown_srv(), srv_loop)
+        fut.result(timeout=2.0)
+        srv_loop.call_soon_threadsafe(srv_loop.stop)
+        t.join(timeout=2.0)

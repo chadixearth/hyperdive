@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Literal, Sequence
 
 import httpx
+import numpy as np
 
 from hyperdive.agent import AgentLoop
 from hyperdive.brain import BrainRouter
@@ -154,5 +155,99 @@ def test_agent_loop_runs_two_turns_and_completes_with_mode_toggle() -> None:
         assert report2.turns[0].tier_used == "memory"
         assert turn_counter["n"] == 2  # LLM was NOT called!
         assert len(driver.actions) == 2
+    finally:
+        agent.close()
+
+
+def test_agent_auto_attaches_visual_grid_on_sparse_canvas_window() -> None:
+    @dataclass
+    class _Frame:
+        bgra: np.ndarray
+
+    @dataclass
+    class _CanvasStep:
+        delta: ScreenDelta
+        frame: _Frame
+        uia_node_count: int = 0
+
+    class _CanvasPerception:
+        def __init__(self) -> None:
+            self.clock = EpochClock(initial=1)
+            self.hud = None
+            self.killswitch = None
+            self.uia = _FakeUia()
+
+        def step(self, *, force_full: bool = False, update_hud: bool = False) -> _CanvasStep:
+            win = ActiveWindow("Miscrits", "miscrits.exe", Rect(100, 100, 640, 480), hwnd=42)
+            return _CanvasStep(
+                delta=ScreenDelta(
+                    epoch=self.clock.current,
+                    ts_ms=1797950123456,
+                    screen=(1920, 1080),
+                    active_window=win,
+                    mode="full" if force_full else "diff",
+                    added=[],
+                ),
+                frame=_Frame(bgra=np.full((720, 1280, 4), 100, dtype=np.uint8)),
+                uia_node_count=0,
+            )
+
+        def close(self) -> None:
+            pass
+
+    seen_image_attached = {"yes": False}
+    turn_n = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        turn_n["n"] += 1
+        body = json.loads(request.content.decode("utf-8"))
+        user_content = body["messages"][1]["content"]
+        if isinstance(user_content, list) and any(p.get("type") == "image_url" for p in user_content):
+            seen_image_attached["yes"] = True
+        if turn_n["n"] == 1:
+            payload = {
+                "epoch": 1,
+                "mode": "act",
+                "speech": "Clicking wildflower.",
+                "preconditions": {"exe": "miscrits.exe"},
+                "actions": [{"op": "click", "x": 420, "y": 310}],
+            }
+        else:
+            payload = {"epoch": 1, "mode": "done", "speech": "Done.", "preconditions": {}, "actions": [{"op": "done"}]}
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': json.dumps(payload)}}]})}\n\n"
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, content=sse)
+
+    perc = _CanvasPerception()
+    driver = _RecordingDriver()
+    prov = ResolvedProvider(
+        name="gemini",
+        api_style="openai",
+        base_url="https://mock.local/v1",
+        fast_model="gemini-2.5-flash",
+        slow_model="gemini-2.5-pro",
+        api_key_env="GEMINI_API_KEY",
+        api_key="k",
+        supports_vision=True,
+    )
+    brain = BrainRouter(prov, epoch_clock=perc.clock, transport=httpx.MockTransport(handler))
+    win = ActiveWindow("Miscrits", "miscrits.exe", Rect(100, 100, 640, 480), hwnd=42)
+    agent = AgentLoop(
+        brain=brain,
+        perception=perc,  # type: ignore[arg-type]
+        control_mode=ControlMode.CONTROL,
+        driver=driver,
+        enable_hud=False,
+        enable_killswitch=False,
+        get_active_window=lambda: win,
+        memory=ProceduralMemory(":memory:"),
+    )
+    try:
+        rep = agent.run_goal("Click wildflower", max_turns=3, verbose=False)
+        assert rep.status == "done"
+        assert seen_image_attached["yes"] is True
+        assert driver.actions == [("click", 420, 310, "left", 1)]
     finally:
         agent.close()

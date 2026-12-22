@@ -24,11 +24,14 @@ from hyperdive.live_omni import (
     GeminiLiveAdapter,
     LiveSessionConfig,
     OpenAiRealtimeOmniAdapter,
+    PersistentLiveSession,
 )
 from hyperdive.mcp_server import HyperDiveMcpServer
 from hyperdive.memory import ProceduralMemory
 from hyperdive.pip_desktop import PipDesktopSession
 from hyperdive.protocol import ControlMode
+from hyperdive.recorder import MacroRecorder
+from hyperdive.spotlight import SpotlightBar
 from hyperdive.ui_server import run_ui
 
 
@@ -101,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument(
         "--provider",
         default="auto",
-        help="auto | deepseek | gemini | openrouter | groq | anthropic | openai | ollama",
+        help="auto | deepseek | gemini | groq | cerebras | openrouter | anthropic | openai | ollama",
     )
     p_run.add_argument("--tier", choices=["auto", "fast", "slow"], default="auto")
     p_run.add_argument("--fast-model", default=None)
@@ -130,6 +133,13 @@ def main(argv: list[str] | None = None) -> int:
     p_mem = sub.add_parser("memory", help="Inspect or clear learned procedural skill memory")
     p_mem.add_argument("action", choices=["list", "clear"], nargs="?", default="list")
     p_mem.add_argument("--json", action="store_true")
+
+    p_rec = sub.add_parser("record", help="Show-Me-Once Macro Recorder: demonstrate once, replay in ~15ms")
+    p_rec.add_argument("goal", type=str, help="Skill name used to trigger instant replay later")
+
+    p_spot = sub.add_parser("spotlight", help="Run global Ctrl+Shift+Space Spotlight mini-bar")
+    p_spot.add_argument("--provider", default="auto")
+    p_spot.add_argument("--control", action="store_true")
 
     p_ui = sub.add_parser("ui", help="Launch the minimalist Desktop Companion UI")
     p_ui.add_argument("--port", type=int, default=8765)
@@ -313,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
             enable_ocr=True,
         )
         brain = BrainRouter(prov, epoch_clock=perception.clock)
+        brain.prewarm(async_mode=True)
         agent = AgentLoop(
             brain=brain,
             perception=perception,
@@ -365,6 +376,56 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         finally:
             mem.close()
+
+    if args.command == "record":
+        mem = ProceduralMemory()
+        rec = MacroRecorder()
+        try:
+            rec.start()
+            print(f"Recording macro '{args.goal}'... Perform your steps now, then press Enter here to save.")
+            input()
+            skill = rec.stop_and_save(mem, goal=args.goal)
+            if skill is None:
+                print("No cacheable steps recorded (sensitive/empty).")
+                return 1
+            print(f"Saved skill [{skill.skill_id[:8]}] '{skill.goal}' ({len(skill.steps)} steps, exe={skill.exe or '*'}).")
+            return 0
+        finally:
+            if rec.recording:
+                rec.stop()
+            mem.close()
+
+    if args.command == "spotlight":
+        from hyperdive.engine import PerceptionEngine
+
+        prov = resolve_provider(args.provider)
+        mode = ControlMode.CONTROL if args.control else ControlMode.TUTOR
+        perc = PerceptionEngine(enable_hud=True, enable_killswitch=True, enable_ocr=True)
+        mem = ProceduralMemory()
+        brain = BrainRouter(prov, epoch_clock=perc.clock)
+        brain.prewarm(async_mode=True)
+        agent = AgentLoop(brain=brain, perception=perc, control_mode=mode, memory=mem)
+
+        def _on_goal(goal_text: str) -> None:
+            rep = agent.run_goal(goal_text, max_turns=8, verbose=True)
+            print(f"[Spotlight -> {rep.status}] {rep.final_message}")
+
+        bar = SpotlightBar(on_submit=_on_goal, memory=mem, exclude_from_capture=True)
+        try:
+            bar.start()
+            if perc.killswitch is not None:
+                perc.killswitch._spotlight_toggle_callback = bar.toggle
+            bar.show()
+            print("HyperDive Spotlight running (Ctrl+Shift+Space to toggle, Ctrl+C here to exit).")
+            while True:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            bar.stop()
+            agent.close()
+            mem.close()
+            perc.close()
 
     if args.command == "ui":
         return run_ui(port=args.port, no_open=args.no_open, no_hud=args.no_hud)
@@ -430,19 +491,39 @@ def main(argv: list[str] | None = None) -> int:
         )
         try:
             prompt = args.prompt.strip()
-            if not prompt:
-                print(f"HyperDive Live ({args.provider} | {args.mode.upper()} mode). Type a prompt and press Enter:")
-                prompt = input("> ").strip()
-            if not prompt:
+            if prompt:
+                frame = tool_srv.perception.capturer.grab(force_fresh=False).bgra
+                evts = asyncio.run(adapter.run_chat_turn(prompt, frame_bgra=frame))
+                for ev in evts:
+                    if ev.kind in ("text", "output_transcript"):
+                        print(ev.text, end="", flush=True)
+                    elif ev.kind == "tool_call":
+                        print(f"\n[tool:{ev.tool_name}] {json.dumps(ev.tool_result)}")
+                print()
                 return 0
-            frame = tool_srv.perception.capturer.grab(force_fresh=False).bgra
-            evts = asyncio.run(adapter.run_chat_turn(prompt, frame_bgra=frame))
-            for ev in evts:
-                if ev.kind in ("text", "output_transcript"):
-                    print(ev.text, end="", flush=True)
-                elif ev.kind == "tool_call":
-                    print(f"\n[tool:{ev.tool_name}] {json.dumps(ev.tool_result)}")
-            print()
+
+            # Interactive persistent WebSocket session (0ms reconnect across turns).
+            session = PersistentLiveSession(adapter)
+            session.start(timeout_s=10.0)
+            print(
+                f"HyperDive Persistent Live ({args.provider} | {args.mode.upper()} mode). "
+                "Type prompts (or 'exit' to quit):"
+            )
+            try:
+                while True:
+                    line = input("> ").strip()
+                    if not line or line.lower() in ("exit", "quit"):
+                        break
+                    frame = tool_srv.perception.capturer.grab(force_fresh=False).bgra
+                    evts = session.send_prompt(line, frame_bgra=frame)
+                    for ev in evts:
+                        if ev.kind in ("text", "output_transcript"):
+                            print(ev.text, end="", flush=True)
+                        elif ev.kind == "tool_call":
+                            print(f"\n[tool:{ev.tool_name}] {json.dumps(ev.tool_result)}")
+                    print()
+            finally:
+                session.close()
             return 0
         except Exception as exc:
             print(f"Live session error: {exc}", file=sys.stderr)

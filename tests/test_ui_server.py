@@ -117,6 +117,10 @@ def test_ui_security_headers_host_check_csrf_and_key_hygiene(tmp_path: Path) -> 
             assert r_mem_clr.status_code == 200
             assert r_mem_clr.json()["cleared"] is True
 
+            # Macro Recorder & Spotlight endpoints enforce CSRF protection.
+            assert client.post("/api/record/start", json={}).status_code == 403
+            assert client.post("/api/spotlight", json={}).status_code == 403
+
             # 5. Saving an API key writes to .env (stripping newlines) and NEVER leaks value in /api/state.
             secret = "sk-never-leak-this-987654321"
             r_save = client.post(

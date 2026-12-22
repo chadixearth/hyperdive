@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import io
 import time
 from typing import Iterable, Sequence
 
 import numpy as np
+from PIL import Image, ImageDraw
 
 from hyperdive.dpi import (
     enable_per_monitor_dpi_v2,
@@ -204,6 +207,48 @@ class PrivacyMask:
             if target.shape[2] == 4:
                 target[r.y : r.bottom, r.x : r.right, 3] = 255
         return target, redacted
+
+
+def encode_visual_crop(
+    frame_bgra: np.ndarray,
+    crop_rect: Rect,
+    *,
+    grid: bool = True,
+    grid_step: int = 150,
+    max_width: int = 1280,
+    quality: int = 72,
+) -> tuple[str, int, int]:
+    """Crop a BGRA frame to crop_rect, optionally overlay a physical-pixel coordinate grid, return base64 JPEG."""
+    h, w = frame_bgra.shape[:2]
+    r = crop_rect.clip(w, h)
+    if r.is_empty:
+        r = Rect(0, 0, w, h)
+    patch = np.ascontiguousarray(frame_bgra[r.y : r.bottom, r.x : r.right, :])
+    img = Image.frombuffer("RGB", (r.w, r.h), memoryview(patch), "raw", "BGRX", 0, 1).copy()
+
+    if grid:
+        draw = ImageDraw.Draw(img)
+        step = max(50, int(grid_step))
+        first_x = ((r.x + step - 1) // step) * step
+        for sx in range(first_x, r.right, step):
+            lx = sx - r.x
+            draw.line([(lx, 0), (lx, r.h)], fill=(0, 229, 255), width=1)
+            draw.rectangle([(lx + 2, 2), (lx + 38, 15)], fill=(15, 23, 42))
+            draw.text((lx + 4, 3), str(sx), fill=(0, 229, 255))
+        first_y = ((r.y + step - 1) // step) * step
+        for sy in range(first_y, r.bottom, step):
+            ly = sy - r.y
+            draw.line([(0, ly), (r.w, ly)], fill=(0, 229, 255), width=1)
+            draw.rectangle([(2, ly + 2), (38, ly + 15)], fill=(15, 23, 42))
+            draw.text((4, ly + 3), str(sy), fill=(0, 229, 255))
+
+    if max_width > 0 and img.width > max_width:
+        scale = max_width / float(img.width)
+        img = img.resize((max_width, max(1, int(round(img.height * scale)))), Image.Resampling.BILINEAR)
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=False)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), img.width, img.height
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):

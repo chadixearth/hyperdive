@@ -20,6 +20,7 @@ class ProviderPreset:
     api_key_env: str | None
     fast_model: str
     slow_model: str
+    supports_vision: bool = False
     extra_headers: tuple[tuple[str, str], ...] = ()
 
 
@@ -31,6 +32,7 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         api_key_env="DEEPSEEK_API_KEY",
         fast_model="deepseek-chat",
         slow_model="deepseek-reasoner",
+        supports_vision=False,
     ),
     "gemini": ProviderPreset(
         name="gemini",
@@ -39,6 +41,7 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         api_key_env="GEMINI_API_KEY",
         fast_model="gemini-2.5-flash",
         slow_model="gemini-2.5-pro",
+        supports_vision=True,
     ),
     "openrouter": ProviderPreset(
         name="openrouter",
@@ -47,8 +50,9 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         api_key_env="OPENROUTER_API_KEY",
         fast_model="google/gemini-2.5-flash",
         slow_model="anthropic/claude-sonnet-4",
+        supports_vision=True,
         extra_headers=(
-            ("HTTP-Referer", "https://github.com/hyperdive"),
+            ("HTTP-Referer", "https://github.com/chadixearth/hyperdive"),
             ("X-Title", "HyperDive"),
         ),
     ),
@@ -59,6 +63,16 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         api_key_env="GROQ_API_KEY",
         fast_model="llama-3.3-70b-versatile",
         slow_model="llama-3.3-70b-versatile",
+        supports_vision=False,
+    ),
+    "cerebras": ProviderPreset(
+        name="cerebras",
+        api_style="openai",
+        base_url="https://api.cerebras.ai/v1",
+        api_key_env="CEREBRAS_API_KEY",
+        fast_model="llama-3.3-70b",
+        slow_model="qwen-3-32b",
+        supports_vision=False,
     ),
     "anthropic": ProviderPreset(
         name="anthropic",
@@ -67,6 +81,7 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         api_key_env="ANTHROPIC_API_KEY",
         fast_model="claude-haiku-4-5",
         slow_model="claude-sonnet-4-5",
+        supports_vision=True,
     ),
     "openai": ProviderPreset(
         name="openai",
@@ -75,6 +90,7 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         api_key_env="OPENAI_API_KEY",
         fast_model="gpt-4.1-mini",
         slow_model="gpt-4.1",
+        supports_vision=True,
     ),
     "ollama": ProviderPreset(
         name="ollama",
@@ -83,6 +99,7 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         api_key_env=None,
         fast_model="qwen2.5:7b",
         slow_model="qwen2.5:14b",
+        supports_vision=False,
     ),
 }
 
@@ -90,6 +107,7 @@ AUTO_PROVIDER_ORDER: tuple[str, ...] = (
     "deepseek",
     "gemini",
     "groq",
+    "cerebras",
     "openrouter",
     "anthropic",
     "openai",
@@ -108,6 +126,7 @@ class ResolvedProvider:
     slow_model: str
     api_key_env: str | None
     api_key: str | None = None
+    supports_vision: bool = False
     extra_headers: tuple[tuple[str, str], ...] = ()
 
     def __repr__(self) -> str:
@@ -223,5 +242,6 @@ def resolve_provider(
         slow_model=resolved_slow,
         api_key_env=preset.api_key_env,
         api_key=api_key,
+        supports_vision=preset.supports_vision,
         extra_headers=preset.extra_headers,
     )

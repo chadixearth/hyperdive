@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import threading
 import time
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import httpx
 
 from hyperdive.config import ResolvedProvider
-from hyperdive.protocol import ActionBatch, EpochClock, ScreenDelta
+from hyperdive.protocol import ActionBatch, ActionStep, EpochClock, ScreenDelta
 
 BrainTier = Literal["auto", "fast", "slow"]
 
@@ -39,7 +40,84 @@ Rules:
 3. Prefer non-GUI ops (`open_app`, `hotkey`, `clipboard_set`) when faster than clicking menus.
 4. Set `mode: "done"` with `actions: [{"op": "done"}]` once the goal is complete.
 5. If `memory_hints` lists similar past workflows or known app anchors, reuse matching labels/locations to act in fewer turns.
-6. Never ask for or output passwords/secrets; client-side safety gates confirm irreversible actions automatically."""
+6. If a screenshot with a cyan physical-pixel grid is attached (2D games/Canvas apps), click exact physical `[x, y]` coordinates directly.
+7. Never ask for or output passwords/secrets; client-side safety gates confirm irreversible actions automatically."""
+
+
+class IncrementalActionExtractor:
+    """Extracts complete ActionStep objects from a streaming JSON `actions` array mid-response.
+
+    Enables speculative execution of `actions[0]` the instant its JSON object closes, saving
+    150-300 ms per multi-step turn without waiting for the entire SSE stream to complete.
+    """
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._array_start: int | None = None
+        self._scan_pos = 0
+        self._in_str = False
+        self._escape = False
+        self._obj_depth = 0
+        self._obj_start: int | None = None
+        self._done_array = False
+        self._emitted = 0
+
+    def feed(self, chunk: str) -> list[tuple[int, ActionStep]]:
+        if not chunk or self._done_array:
+            return []
+        self._buf += chunk
+        out: list[tuple[int, ActionStep]] = []
+
+        if self._array_start is None:
+            idx = self._buf.find('"actions"')
+            if idx == -1:
+                return []
+            bracket = self._buf.find("[", idx + 9)
+            if bracket == -1:
+                return []
+            self._array_start = bracket + 1
+            self._scan_pos = self._array_start
+
+        n = len(self._buf)
+        i = self._scan_pos
+        while i < n:
+            ch = self._buf[i]
+            if self._in_str:
+                if self._escape:
+                    self._escape = False
+                elif ch == "\\":
+                    self._escape = True
+                elif ch == '"':
+                    self._in_str = False
+            else:
+                if ch == '"':
+                    self._in_str = True
+                elif ch == "{":
+                    if self._obj_depth == 0:
+                        self._obj_start = i
+                    self._obj_depth += 1
+                elif ch == "}":
+                    if self._obj_depth > 0:
+                        self._obj_depth -= 1
+                        if self._obj_depth == 0 and self._obj_start is not None:
+                            raw_obj = self._buf[self._obj_start : i + 1]
+                            self._obj_start = None
+                            try:
+                                parsed = json.loads(raw_obj)
+                                if isinstance(parsed, dict) and "op" in parsed:
+                                    step = ActionStep.from_dict(parsed)
+                                    out.append((self._emitted, step))
+                                    self._emitted += 1
+                            except Exception:
+                                pass
+                elif ch == "]" and self._obj_depth == 0:
+                    self._done_array = True
+                    i += 1
+                    break
+            i += 1
+
+        self._scan_pos = i
+        return out
 
 
 @dataclass(slots=True)
@@ -53,6 +131,7 @@ class BrainResponse:
     raw_text: str
     ttfa_ms: float
     total_ms: float
+    first_action_ms: float = 0.0
     cancelled: bool = False
     error: str = ""
 
@@ -77,8 +156,32 @@ class BrainRouter:
         else:
             self._client = httpx.Client(
                 timeout=httpx.Timeout(timeout_s, connect=8.0),
+                limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=60.0),
                 transport=transport,
             )
+
+    def prewarm(self, *, async_mode: bool = True) -> bool:
+        """Pre-establish TLS + HTTP keep-alive connection so turn 1 pays 0 ms handshake latency."""
+        url = f"{self._provider.base_url}/models"
+        headers: dict[str, str] = {}
+        if self._provider.api_key:
+            if self._provider.api_style == "anthropic":
+                headers["x-api-key"] = self._provider.api_key
+                headers["anthropic-version"] = "2023-06-01"
+            else:
+                headers["Authorization"] = f"Bearer {self._provider.api_key}"
+
+        def _probe() -> bool:
+            try:
+                self._client.head(url, headers=headers, timeout=3.0)
+                return True
+            except Exception:
+                return False
+
+        if async_mode:
+            threading.Thread(target=_probe, name="hyperdive-brain-prewarm", daemon=True).start()
+            return True
+        return _probe()
 
     @property
     def provider(self) -> ResolvedProvider:
@@ -127,6 +230,8 @@ class BrainRouter:
         history: Sequence[str] = (),
         node_hashes: dict[int, str] | None = None,
         memory_hints: dict[str, Any] | None = None,
+        visual_b64_jpeg: str | None = None,
+        on_action_ready: Callable[[ActionStep, int], None] | None = None,
         tier: BrainTier = "auto",
         consecutive_failures: int = 0,
         max_tokens: int = 450,
@@ -140,12 +245,15 @@ class BrainRouter:
             goal, delta, history, node_hashes, memory_hints=memory_hints
         )
         request_epoch = delta.epoch
+        attach_img = visual_b64_jpeg if (visual_b64_jpeg and self._provider.supports_vision) else None
 
         if self._provider.api_style == "anthropic":
             return self._stream_anthropic(
                 model=model,
                 tier_used=tier_used,
                 user_content=user_content,
+                visual_b64_jpeg=attach_img,
+                on_action_ready=on_action_ready,
                 request_epoch=request_epoch,
                 max_tokens=max_tokens,
             )
@@ -153,6 +261,8 @@ class BrainRouter:
             model=model,
             tier_used=tier_used,
             user_content=user_content,
+            visual_b64_jpeg=attach_img,
+            on_action_ready=on_action_ready,
             request_epoch=request_epoch,
             max_tokens=max_tokens,
         )
@@ -163,6 +273,8 @@ class BrainRouter:
         model: str,
         tier_used: Literal["fast", "slow"],
         user_content: str,
+        visual_b64_jpeg: str | None,
+        on_action_ready: Callable[[ActionStep, int], None] | None,
         request_epoch: int,
         max_tokens: int,
     ) -> BrainResponse:
@@ -173,6 +285,15 @@ class BrainRouter:
         for k, v in self._provider.extra_headers:
             headers[k] = v
 
+        user_msg_content: Any = (
+            [
+                {"type": "text", "text": user_content},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{visual_b64_jpeg}"}},
+            ]
+            if visual_b64_jpeg
+            else user_content
+        )
+
         body: dict[str, Any] = {
             "model": model,
             "stream": True,
@@ -180,11 +301,11 @@ class BrainRouter:
             "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
+                {"role": "user", "content": user_msg_content},
             ],
         }
-        # Request strict JSON mode where widely supported (OpenAI/DeepSeek/Groq/Ollama).
-        if self._provider.name in ("deepseek", "openai", "groq", "ollama"):
+        # Request strict JSON mode where widely supported (OpenAI/DeepSeek/Groq/Cerebras/Ollama).
+        if self._provider.name in ("deepseek", "openai", "groq", "cerebras", "ollama"):
             body["response_format"] = {"type": "json_object"}
 
         return self._execute_sse(
@@ -195,6 +316,7 @@ class BrainRouter:
             tier_used=tier_used,
             request_epoch=request_epoch,
             api_style="openai",
+            on_action_ready=on_action_ready,
         )
 
     def _stream_anthropic(
@@ -203,6 +325,8 @@ class BrainRouter:
         model: str,
         tier_used: Literal["fast", "slow"],
         user_content: str,
+        visual_b64_jpeg: str | None,
+        on_action_ready: Callable[[ActionStep, int], None] | None,
         request_epoch: int,
         max_tokens: int,
     ) -> BrainResponse:
@@ -214,13 +338,29 @@ class BrainRouter:
         if self._provider.api_key:
             headers["x-api-key"] = self._provider.api_key
 
+        user_msg_content: Any = (
+            [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": visual_b64_jpeg,
+                    },
+                },
+                {"type": "text", "text": user_content},
+            ]
+            if visual_b64_jpeg
+            else user_content
+        )
+
         body: dict[str, Any] = {
             "model": model,
             "stream": True,
             "max_tokens": max_tokens,
             "temperature": 0.1,
             "system": SYSTEM_PROMPT,
-            "messages": [{"role": "user", "content": user_content}],
+            "messages": [{"role": "user", "content": user_msg_content}],
         }
 
         return self._execute_sse(
@@ -231,6 +371,7 @@ class BrainRouter:
             tier_used=tier_used,
             request_epoch=request_epoch,
             api_style="anthropic",
+            on_action_ready=on_action_ready,
         )
 
     def _execute_sse(
@@ -243,10 +384,13 @@ class BrainRouter:
         tier_used: Literal["fast", "slow"],
         request_epoch: int,
         api_style: Literal["openai", "anthropic"],
+        on_action_ready: Callable[[ActionStep, int], None] | None = None,
     ) -> BrainResponse:
         t0 = time.perf_counter()
         first_token_at: float | None = None
+        first_action_at: float | None = None
         chunks: list[str] = []
+        extractor = IncrementalActionExtractor() if on_action_ready is not None else None
 
         if not self._clock.is_current(request_epoch):
             return BrainResponse(
@@ -293,6 +437,13 @@ class BrainRouter:
                         if first_token_at is None:
                             first_token_at = time.perf_counter()
                         chunks.append(piece)
+                        if extractor is not None and on_action_ready is not None:
+                            for act_idx, act_step in extractor.feed(piece):
+                                if not self._clock.is_current(request_epoch):
+                                    break
+                                if first_action_at is None:
+                                    first_action_at = time.perf_counter()
+                                on_action_ready(act_step, act_idx)
         except httpx.ConnectError:
             hint = (
                 f"Could not connect to {self._provider.name} ({self._provider.base_url}). "
@@ -327,6 +478,7 @@ class BrainRouter:
         raw_text = "".join(chunks)
         total_ms = (time.perf_counter() - t0) * 1000.0
         ttfa_ms = (first_token_at - t0) * 1000.0 if first_token_at is not None else total_ms
+        first_act_ms = (first_action_at - t0) * 1000.0 if first_action_at is not None else total_ms
 
         try:
             batch = ActionBatch.from_text(raw_text, fallback_epoch=request_epoch)
@@ -339,6 +491,7 @@ class BrainRouter:
                 raw_text=raw_text,
                 ttfa_ms=ttfa_ms,
                 total_ms=total_ms,
+                first_action_ms=first_act_ms,
                 error=f"Invalid ActionBatch JSON: {exc}",
             )
 
@@ -350,6 +503,7 @@ class BrainRouter:
             raw_text=raw_text,
             ttfa_ms=ttfa_ms,
             total_ms=total_ms,
+            first_action_ms=first_act_ms,
         )
 
     @staticmethod

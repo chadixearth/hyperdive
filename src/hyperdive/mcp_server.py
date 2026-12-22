@@ -7,18 +7,14 @@ without ever touching, scraping, or proxying user subscription credentials.
 
 from __future__ import annotations
 
-import base64
-import io
 import json
 import sys
 import threading
 import time
 from typing import Any, Callable, TextIO
 
-import numpy as np
-from PIL import Image, ImageDraw
-
 from hyperdive import __version__
+from hyperdive.capture import encode_visual_crop
 from hyperdive.dpi import get_foreground_window_info
 from hyperdive.engine import PerceptionEngine
 from hyperdive.executor import SpeculativeExecutor
@@ -249,43 +245,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
-
-
-def _encode_visual_crop(
-    frame_bgra: np.ndarray,
-    crop_rect: Rect,
-    *,
-    grid: bool = True,
-    grid_step: int = 150,
-    quality: int = 72,
-) -> tuple[str, int, int]:
-    """Crop BGRA frame to crop_rect, optionally stamp physical pixel coordinates, return base64 JPEG."""
-    h, w = frame_bgra.shape[:2]
-    r = crop_rect.clip(w, h)
-    if r.is_empty:
-        r = Rect(0, 0, w, h)
-    patch = np.ascontiguousarray(frame_bgra[r.y : r.bottom, r.x : r.right, :])
-    img = Image.frombuffer("RGB", (r.w, r.h), memoryview(patch), "raw", "BGRX", 0, 1).copy()
-
-    if grid:
-        draw = ImageDraw.Draw(img)
-        step = max(50, int(grid_step))
-        first_x = ((r.x + step - 1) // step) * step
-        for sx in range(first_x, r.right, step):
-            lx = sx - r.x
-            draw.line([(lx, 0), (lx, r.h)], fill=(0, 229, 255), width=1)
-            draw.rectangle([(lx + 2, 2), (lx + 38, 15)], fill=(15, 23, 42))
-            draw.text((lx + 4, 3), str(sx), fill=(0, 229, 255))
-        first_y = ((r.y + step - 1) // step) * step
-        for sy in range(first_y, r.bottom, step):
-            ly = sy - r.y
-            draw.line([(0, ly), (r.w, ly)], fill=(0, 229, 255), width=1)
-            draw.rectangle([(2, ly + 2), (38, ly + 15)], fill=(15, 23, 42))
-            draw.text((4, ly + 3), str(sy), fill=(0, 229, 255))
-
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=quality, optimize=False)
-    return base64.b64encode(buf.getvalue()).decode("ascii"), r.w, r.h
 
 
 class HyperDiveMcpServer:
@@ -537,11 +496,12 @@ class HyperDiveMcpServer:
                 crop = win.rect.clip(fw, fh)
             else:
                 crop = Rect(0, 0, fw, fh)
-            b64, iw, ih = _encode_visual_crop(
+            b64, iw, ih = encode_visual_crop(
                 frame.bgra,
                 crop,
                 grid=bool(args.get("grid", True)),
                 grid_step=int(args.get("grid_step", 150)),
+                max_width=0,
                 quality=int(args.get("quality", 72)),
             )
             return {

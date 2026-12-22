@@ -25,6 +25,7 @@ WM_MOUSEMOVE: Final[int] = 0x0200
 WM_QUIT: Final[int] = 0x0012
 
 VK_ESCAPE: Final[int] = 0x1B
+VK_SPACE: Final[int] = 0x20
 VK_A: Final[int] = 0x41
 CTRL_VKS: frozenset[int] = frozenset({0x11, 0xA2, 0xA3})
 SHIFT_VKS: frozenset[int] = frozenset({0x10, 0xA0, 0xA1})
@@ -171,12 +172,14 @@ class KillSwitchStateMachine:
         mouse_threshold_px: float = 35.0,
         on_abort: Callable[[AbortEvent], None] | None = None,
         on_mode_toggle: Callable[[], None] | None = None,
+        on_spotlight_toggle: Callable[[], None] | None = None,
     ) -> None:
         self._clock = epoch_clock
         self._esc_window_ns = int(double_esc_window_ms * 1_000_000)
         self._mouse_threshold_px = float(mouse_threshold_px)
         self._on_abort = on_abort
         self._on_mode_toggle = on_mode_toggle
+        self._on_spotlight_toggle = on_spotlight_toggle
 
         self._armed = False
         self._anchor_pos: tuple[int, int] | None = None
@@ -185,7 +188,9 @@ class KillSwitchStateMachine:
         self._ctrl_held = False
         self._shift_held = False
         self._toggle_a_held = False
+        self._toggle_space_held = False
         self._mode_toggle_count = 0
+        self._spotlight_toggle_count = 0
 
     @property
     def armed(self) -> bool:
@@ -194,6 +199,10 @@ class KillSwitchStateMachine:
     @property
     def mode_toggle_count(self) -> int:
         return self._mode_toggle_count
+
+    @property
+    def spotlight_toggle_count(self) -> int:
+        return self._spotlight_toggle_count
 
     def arm(self, anchor_pos: tuple[int, int] | None = None) -> None:
         self._armed = True
@@ -229,6 +238,17 @@ class KillSwitchStateMachine:
                 self._mode_toggle_count += 1
                 if self._on_mode_toggle is not None:
                     self._on_mode_toggle()
+            return None
+
+        if vk_code == VK_SPACE:
+            if not is_down:
+                self._toggle_space_held = False
+                return None
+            if not self._toggle_space_held and self._ctrl_held and self._shift_held:
+                self._toggle_space_held = True
+                self._spotlight_toggle_count += 1
+                if self._on_spotlight_toggle is not None:
+                    self._on_spotlight_toggle()
             return None
 
         if vk_code != VK_ESCAPE:
@@ -309,13 +329,16 @@ class HardwareKillSwitch:
         mouse_threshold_px: float = 35.0,
         on_abort: Callable[[AbortEvent], None] | None = None,
         on_mode_toggle: Callable[[], None] | None = None,
+        on_spotlight_toggle: Callable[[], None] | None = None,
     ) -> None:
         self._clock = epoch_clock
         self._user_callback = on_abort
         self._mode_toggle_callback = on_mode_toggle
+        self._spotlight_toggle_callback = on_spotlight_toggle
         self._release_event = threading.Event()
         self._abort_pending = threading.Event()
         self._mode_toggle_event = threading.Event()
+        self._spotlight_toggle_event = threading.Event()
         self._stop_worker = threading.Event()
         self._ready = threading.Event()
         self._start_error: BaseException | None = None
@@ -335,6 +358,7 @@ class HardwareKillSwitch:
             mouse_threshold_px=mouse_threshold_px,
             on_abort=self._handle_abort_from_hook,
             on_mode_toggle=self._handle_mode_toggle_from_hook,
+            on_spotlight_toggle=self._handle_spotlight_toggle_from_hook,
         )
 
     @property
@@ -350,6 +374,10 @@ class HardwareKillSwitch:
 
     def _handle_mode_toggle_from_hook(self) -> None:
         self._mode_toggle_event.set()
+        self._release_event.set()
+
+    def _handle_spotlight_toggle_from_hook(self) -> None:
+        self._spotlight_toggle_event.set()
         self._release_event.set()
 
     def arm(self) -> tuple[int, int]:
@@ -415,6 +443,10 @@ class HardwareKillSwitch:
                     self._mode_toggle_event.clear()
                     if self._mode_toggle_callback is not None:
                         self._mode_toggle_callback()
+                if self._spotlight_toggle_event.is_set():
+                    self._spotlight_toggle_event.clear()
+                    if self._spotlight_toggle_callback is not None:
+                        self._spotlight_toggle_callback()
 
     def _hook_loop(self) -> None:
         self._hook_tid = int(_kernel32.GetCurrentThreadId())

@@ -25,7 +25,10 @@ HyperDive is an open-source, Windows-first alternative to OpenAI Skydive built a
 - **Two-Tier Procedural + Semantic Memory (`src/hyperdive/memory.py`):**
   - **Hot Replay (Local SQLite, `<1 ms`):** Automatically learns successful multi-step workflows and window-relative app landmarks. On repeat runs, re-binds targets to live UIA nodes or scaled window coordinates and replays locally with **zero LLM calls** — automatically decaying and falling back to the LLM if the UI drifts.
   - **Optional [`gorus`](https://github.com/chadixearth/gorus) Semantic Bridge:** When `gorus` is on `PATH`, newly learned non-sensitive skill summaries mirror asynchronously to namespace `hyperdive`, and `gorus` supplies cross-project entity-graph hints on novel LLM turns.
-- **Model-Agnostic Brain + Live Omni:** Works with **DeepSeek**, **Gemini** (REST + **Gemini 4 Live** WebSocket in Chat-only or Voice mode), **Groq**, **OpenRouter**, **Anthropic Claude**, **OpenAI**, **Qwen3.5-Omni / MiniCPM-o 4.5**, and local **Ollama / vLLM**.
+- **Ultra-Fast Direct APIs + Streaming Action Execution:** Supports **Cerebras** (`~100–200 ms` TTFA), **Groq**, **Gemini** (REST + persistent **Gemini 4 Live** WebSocket in Chat or Voice mode), **DeepSeek**, **OpenRouter**, **Anthropic Claude**, **OpenAI**, **Qwen3.5-Omni / MiniCPM-o 4.5**, and local **Ollama / vLLM** — with TLS keep-alive pre-warming and incremental streaming action extraction (`actions[0]` fires before `[DONE]`).
+- **Native Hybrid Vision Grounding:** Standalone `AgentLoop` automatically crops the active window with a physical-pixel coordinate grid whenever an app has sparse UIA nodes (2D games, Canvas, Figma, Electron) on vision-capable providers (`Gemini`, `Claude`, `OpenAI`, `OpenRouter`).
+- **"Show Me Once, Replay in 15 ms" Macro Recorder (`src/hyperdive/recorder.py`):** Click **Record** (or run `hyperdive record "<skill>"`), demonstrate a workflow once, and save it into `ProceduralMemory` (automatically scrubbing secrets and sensitive windows) for instant zero-LLM replay.
+- **Global Spotlight Mini-Bar (`Ctrl+Shift+Space`, `src/hyperdive/spotlight.py`):** Native Win32 capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) floating command bar that pops up in `< 5 ms` over any app or game, previews instant memory matches as you type, and executes on `Enter`.
 - **Desktop Companion UI (`hyperdive ui`):** Editorial minimalist floating app (`127.0.0.1`, strict CSP without `'unsafe-inline'`, DNS-rebinding Host guard, CSRF token, zero `.innerHTML`, Chat/Voice selector, masked `.env` editor, learned memory telemetry, and live PiP preview).
 - **ToS-Clean MCP Server (`hyperdive mcp`):** Connects directly to **Antigravity, Claude Code, Codex CLI, and Gemini CLI** over local stdio with 10 tools (`get_screen_delta`, `inspect_screen`, `highlight`, `act_batch`, `wait_for_change`, `get_status`, `clear_hud`, `recall_memory`, `save_memory`, `replay_memory`) — zero OAuth scraping or token proxying.
 - **UFO2-Style Background PiP Desktop (`hyperdive pip`):** Runs background apps inside an isolated Win32 secondary desktop (`CreateDesktopW`) so your primary mouse cursor is never hijacked.
@@ -51,8 +54,14 @@ uv run hyperdive ui
 # Run a standalone desktop goal (starts in safe Tutor Mode; add --control to act)
 uv run hyperdive run "Open Notepad and draft a checklist" --provider gemini --control
 
-# True realtime Live Omni (Chat-only without mic, or --mode voice)
-uv run hyperdive live --provider gemini_live --mode chat --prompt "What is on my screen?"
+# True realtime Persistent Live Omni (Chat-only without mic, or --mode voice)
+uv run hyperdive live --provider gemini_live --mode chat
+
+# Show-Me-Once Macro Recorder: demonstrate once, replay in ~15ms with 0 LLM calls
+uv run hyperdive record "Save Chrome settings"
+
+# Global Spotlight Mini-Bar (Ctrl+Shift+Space from any app)
+uv run hyperdive spotlight --provider cerebras --control
 
 # Run as an MCP stdio server for Antigravity / Claude Code / Codex / Gemini CLI
 uv run hyperdive mcp

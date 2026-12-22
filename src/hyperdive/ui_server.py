@@ -26,11 +26,18 @@ from hyperdive.brain import BrainRouter
 from hyperdive.config import load_env_map, provider_statuses, resolve_provider
 from hyperdive.dpi import get_foreground_window_info
 from hyperdive.engine import PerceptionEngine
-from hyperdive.live_omni import GeminiLiveAdapter, LiveSessionConfig, OpenAiRealtimeOmniAdapter
+from hyperdive.live_omni import (
+    GeminiLiveAdapter,
+    LiveSessionConfig,
+    OpenAiRealtimeOmniAdapter,
+    PersistentLiveSession,
+)
 from hyperdive.mcp_server import HyperDiveMcpServer
 from hyperdive.memory import ProceduralMemory
 from hyperdive.pip_desktop import PipDesktopSession
 from hyperdive.protocol import AbortReason, ControlMode, EpochClock
+from hyperdive.recorder import MacroRecorder
+from hyperdive.spotlight import SpotlightBar
 from hyperdive.voice import FullDuplexVoiceController
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
@@ -42,6 +49,7 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "ANTHROPIC_API_KEY",
         "OPENROUTER_API_KEY",
         "GROQ_API_KEY",
+        "CEREBRAS_API_KEY",
         "OPENAI_API_KEY",
         "OLLAMA_BASE_URL",
         "OLLAMA_MODEL",
@@ -183,6 +191,10 @@ class HyperDiveUiController:
         self._fallback_clock = EpochClock(initial=1)
         self._voice = FullDuplexVoiceController(self._fallback_clock)
         self._memory = ProceduralMemory(db_path=config.repo_dir / ".hyperdive" / "memory.db")
+        self._recorder = MacroRecorder()
+        self._spotlight: SpotlightBar | None = None
+        self._live_session: PersistentLiveSession | None = None
+        self._live_provider_key: str = ""
         self._pip: PipDesktopSession | None = None
         self._last_snapshot: dict[str, Any] = {
             "active_window": {"title": "", "exe": "", "rect": [0, 0, 0, 0]},
@@ -206,6 +218,17 @@ class HyperDiveUiController:
             )
             if self._perception.killswitch is not None:
                 self._perception.killswitch._mode_toggle_callback = self.toggle_mode
+                if self._spotlight is None and not self._config.lazy_perception:
+                    try:
+                        self._spotlight = SpotlightBar(
+                            on_submit=self._submit_from_spotlight,
+                            memory=self._memory,
+                            exclude_from_capture=True,
+                        )
+                        self._spotlight.start()
+                        self._perception.killswitch._spotlight_toggle_callback = self._spotlight.toggle
+                    except Exception:
+                        self._spotlight = None
             self._voice = FullDuplexVoiceController(self._perception.clock)
         return self._perception
 
@@ -253,6 +276,12 @@ class HyperDiveUiController:
                     "stats": self._memory.stats(),
                     "skills": [s.to_dict() for s in self._memory.list_skills(limit=8)],
                 },
+                "recording": {
+                    "active": self._recorder.recording,
+                    "steps": self._recorder.step_count,
+                },
+                "live_connected": bool(self._live_session and self._live_session.connected),
+                "spotlight_ready": bool(self._spotlight is not None),
                 "providers": provider_statuses(),
                 "events": list(self._events)[-40:],
                 "mcp_snippets": build_mcp_snippets(self._config.repo_dir),
@@ -325,10 +354,51 @@ class HyperDiveUiController:
 
     def stop_active(self) -> dict[str, Any]:
         evt = self.clock.bump(AbortReason.MANUAL, details="stopped from Companion UI")
+        if self._live_session is not None:
+            self._live_session.interrupt("stopped from Companion UI")
+            self._live_session.close()
+            self._live_session = None
+            self._live_provider_key = ""
         if self._perception is not None and self._perception.hud is not None:
             self._perception.hud.clear()
         self._push_event("abort", f"Stopped active task (epoch -> {evt.epoch}).")
         return {"epoch": evt.epoch, "stopped": True}
+
+    def start_recording(self) -> dict[str, Any]:
+        if self._recorder.recording:
+            return {"recording": True, "steps": self._recorder.step_count}
+        self._recorder.start()
+        self._push_event("recorder", "Macro recording started — perform the workflow once, then click Save Macro.")
+        return {"recording": True, "steps": 0}
+
+    def stop_recording(self, goal: str = "") -> dict[str, Any]:
+        clean_goal = goal.strip() or f"Recorded workflow {time.strftime('%H:%M:%S')}"
+        skill = self._recorder.stop_and_save(self._memory, goal=clean_goal)
+        if skill is None:
+            self._push_event("recorder", "Macro recording stopped (no cacheable steps recorded).")
+            return {"recording": False, "saved": False, "skill": None}
+        self._push_event(
+            "recorder",
+            f"Saved 15ms skill '{skill.goal}' ({len(skill.steps)} steps for {skill.exe or 'any app'}).",
+        )
+        return {"recording": False, "saved": True, "skill": skill.to_dict()}
+
+    def toggle_spotlight(self) -> dict[str, Any]:
+        if self._spotlight is None:
+            self._spotlight = SpotlightBar(
+                on_submit=self._submit_from_spotlight,
+                memory=self._memory,
+                exclude_from_capture=True,
+            )
+            self._spotlight.start()
+        self._spotlight.toggle()
+        return {"visible": self._spotlight.visible}
+
+    def _submit_from_spotlight(self, goal: str) -> None:
+        try:
+            self.start_run(goal=goal, provider="auto", tier="auto")
+        except Exception as exc:
+            self._push_event("error", f"Spotlight error: {exc}")
 
     def get_memory(self) -> dict[str, Any]:
         return {
@@ -518,8 +588,6 @@ class HyperDiveUiController:
         return {"started": True, "provider": resolved.name, "model": resolved.fast_model}
 
     def _start_live_omni_run(self, *, goal: str, provider: str) -> dict[str, Any]:
-        import asyncio
-
         env = load_env_map(cwd=self._config.repo_dir)
         api_key = (
             env.get("GEMINI_API_KEY", "").strip()
@@ -533,7 +601,9 @@ class HyperDiveUiController:
         ws_url = env.get("QWEN_OMNI_WS_URL", "").strip() if provider == "qwen_omni" else None
         with self._lock:
             if self._running:
-                raise RuntimeError("A task is already running. Press Stop first.")
+                if self._live_session is not None:
+                    self._live_session.interrupt("chat barge-in")
+                raise RuntimeError("Interrupted previous Live turn — click Run again once idle.")
             self._running = True
             self._active_goal = goal
             cur_input_mode = self._input_mode
@@ -546,32 +616,46 @@ class HyperDiveUiController:
             ws_url=ws_url or None,
             voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
         )
+        session_key = f"{cfg.provider}:{cfg.input_mode}:{cfg.resolved_model()}:{cur_ctrl_mode.value}"
+        reused = bool(self._live_session and self._live_session.connected and self._live_provider_key == session_key)
         self._push_event(
             "run_start",
-            f"Starting Live Omni ({cfg.provider} | {cfg.input_mode.upper()} mode): {goal}",
+            f"{'Reusing warm' if reused else 'Opening persistent'} Live Omni WS "
+            f"({cfg.provider} | {cfg.input_mode.upper()}): {goal}",
         )
 
         def _live_worker() -> None:
             perc = self._ensure_perception()
-            tool_srv = HyperDiveMcpServer(
-                perception=perc,
-                control_mode=cur_ctrl_mode,
-                enable_hud=False,
-                enable_killswitch=False,
-                memory=self._memory,
-            )
-            adapter = (
-                GeminiLiveAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
-                if cfg.provider == "gemini_live"
-                else OpenAiRealtimeOmniAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
-            )
             try:
+                if self._live_session is None or not self._live_session.connected or self._live_provider_key != session_key:
+                    if self._live_session is not None:
+                        self._live_session.close()
+                    tool_srv = HyperDiveMcpServer(
+                        perception=perc,
+                        control_mode=cur_ctrl_mode,
+                        enable_hud=False,
+                        enable_killswitch=False,
+                        memory=self._memory,
+                    )
+                    adapter = (
+                        GeminiLiveAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
+                        if cfg.provider == "gemini_live"
+                        else OpenAiRealtimeOmniAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
+                    )
+                    self._live_session = PersistentLiveSession(adapter)
+                    self._live_session.start(timeout_s=10.0)
+                    self._live_provider_key = session_key
+
                 frame = perc.capturer.grab(force_fresh=False).bgra
-                events = asyncio.run(adapter.run_chat_turn(goal, frame_bgra=frame))
+                events = self._live_session.send_prompt(goal, frame_bgra=frame)
                 text_out = "".join(e.text for e in events if e.kind in ("text", "output_transcript"))
                 for ev in events:
                     if ev.kind == "tool_call":
-                        self._push_event("turn", f"Live tool {ev.tool_name}", meta={"steps": json.dumps(ev.tool_result)[:120]})
+                        self._push_event(
+                            "turn",
+                            f"Live tool {ev.tool_name}",
+                            meta={"steps": json.dumps(ev.tool_result)[:120]},
+                        )
                 self._push_event("run_end", text_out or "Live turn complete.")
             except Exception as exc:
                 self._push_event("error", f"Live Omni error: {type(exc).__name__}: {exc}")
@@ -582,10 +666,18 @@ class HyperDiveUiController:
 
         self._worker = threading.Thread(target=_live_worker, name="hyperdive-ui-live", daemon=True)
         self._worker.start()
-        return {"started": True, "provider": cfg.provider, "model": cfg.resolved_model()}
+        return {"started": True, "provider": cfg.provider, "model": cfg.resolved_model(), "persistent_ws": True}
 
     def close(self) -> None:
         self.stop_pip()
+        if self._recorder.recording:
+            self._recorder.stop()
+        if self._spotlight is not None:
+            self._spotlight.stop()
+            self._spotlight = None
+        if self._live_session is not None:
+            self._live_session.close()
+            self._live_session = None
         self._memory.close()
         if self._perception is not None:
             self._perception.close()
@@ -787,6 +879,16 @@ class HyperDiveUiServer:
                             clear_all=bool(body.get("clear_all", False)),
                         )
                         self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/record/start":
+                        self._send_json(HTTPStatus.OK, parent.controller.start_recording())
+                        return
+                    if path == "/api/record/stop":
+                        res = parent.controller.stop_recording(goal=str(body.get("goal", "")))
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/spotlight":
+                        self._send_json(HTTPStatus.OK, parent.controller.toggle_spotlight())
                         return
                     if path == "/api/run":
                         res = parent.controller.start_run(

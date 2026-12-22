@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import httpx
 
-from hyperdive.brain import BrainRouter
-from hyperdive.config import ResolvedProvider
+from hyperdive.brain import BrainRouter, IncrementalActionExtractor
+from hyperdive.config import ResolvedProvider, resolve_provider
 from hyperdive.protocol import (
     AbortReason,
     ActionOp,
@@ -163,5 +163,75 @@ def test_mid_stream_epoch_bump_cancels_request_immediately() -> None:
         resp = router.plan_batch(goal="Click", delta=_sample_delta(12))
         assert resp.cancelled is True
         assert resp.batch is None
+    finally:
+        router.close()
+
+
+def test_cerebras_prewarm_streaming_action_extraction_and_vision_payload() -> None:
+    prov = resolve_provider("cerebras", env={"CEREBRAS_API_KEY": "csk-test"})
+    assert prov.name == "cerebras"
+    assert prov.supports_vision is False
+
+    # IncrementalActionExtractor yields each ActionStep as soon as its closing brace streams in.
+    ext = IncrementalActionExtractor()
+    parts = [
+        '{"epoch":5,"mode":"act","actions":[',
+        '{"op":"click","id":14,"label":"Save"}',
+        ',{"op":"type","text":"hello } world"}',
+        "]}",
+    ]
+    assert ext.feed(parts[0]) == []
+    first = ext.feed(parts[1])
+    assert len(first) == 1
+    assert first[0][0] == 0 and first[0][1].op == ActionOp.CLICK and first[0][1].id == 14
+    second = ext.feed(parts[2])
+    assert len(second) == 1
+    assert second[0][0] == 1 and second[0][1].op == ActionOp.TYPE and second[0][1].text == "hello } world"
+    assert ext.feed(parts[3]) == []
+
+    # Vision-capable Gemini provider attaches image_url multipart content & prewarms via HEAD /models.
+    seen: list[tuple[str, str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            seen.append(("HEAD", str(request.url), None))
+            return httpx.Response(200)
+        body = json.loads(request.content.decode("utf-8"))
+        seen.append(("POST", str(request.url), body["messages"][1]["content"]))
+        payload = {
+            "epoch": 5,
+            "mode": "act",
+            "speech": "Clicking visual target.",
+            "preconditions": {},
+            "actions": [
+                {"op": "click", "x": 500, "y": 300},
+                {"op": "hotkey", "keys": ["enter"]},
+            ],
+        }
+        txt = json.dumps(payload)
+        sse = (
+            f"data: {json.dumps({'choices': [{'delta': {'content': txt[:95]}}]})}\n\n"
+            f"data: {json.dumps({'choices': [{'delta': {'content': txt[95:]}}]})}\n\n"
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        return httpx.Response(200, content=sse)
+
+    gem = resolve_provider("gemini", env={"GEMINI_API_KEY": "gem-test"})
+    assert gem.supports_vision is True
+    router = BrainRouter(gem, epoch_clock=EpochClock(initial=5), transport=httpx.MockTransport(handler))
+    streamed_ops: list[ActionOp] = []
+    try:
+        assert router.prewarm(async_mode=False) is True
+        resp = router.plan_batch(
+            goal="Click game bush",
+            delta=_sample_delta(5),
+            visual_b64_jpeg="AAAA",
+            on_action_ready=lambda step, _idx: streamed_ops.append(step.op),
+        )
+        assert not resp.error
+        assert streamed_ops == [ActionOp.CLICK, ActionOp.HOTKEY]
+        assert seen[0][0] == "HEAD"
+        assert isinstance(seen[1][2], list)
+        assert seen[1][2][1]["type"] == "image_url"
     finally:
         router.close()
