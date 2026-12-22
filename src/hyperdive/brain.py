@@ -286,6 +286,23 @@ class BrainRouter:
                         if first_token_at is None:
                             first_token_at = time.perf_counter()
                         chunks.append(piece)
+        except httpx.ConnectError:
+            hint = (
+                f"Could not connect to {self._provider.name} ({self._provider.base_url}). "
+                "If using local Ollama, run `ollama serve` — or open Subscriptions & Keys to save "
+                "an API key (Gemini/DeepSeek/Groq), or chat directly in Antigravity via hyperdive MCP."
+            )
+            return BrainResponse(
+                provider=self._provider.name,
+                model=model,
+                tier_used=tier_used,
+                batch=None,
+                raw_text="".join(chunks),
+                ttfa_ms=(first_token_at - t0) * 1000.0 if first_token_at is not None else 0.0,
+                total_ms=(time.perf_counter() - t0) * 1000.0,
+                cancelled=False,
+                error=hint,
+            )
         except Exception as exc:
             # Never include headers/keys in error messages.
             return BrainResponse(
