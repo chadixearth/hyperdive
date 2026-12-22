@@ -26,6 +26,7 @@ from hyperdive.live_omni import (
     OpenAiRealtimeOmniAdapter,
 )
 from hyperdive.mcp_server import HyperDiveMcpServer
+from hyperdive.memory import ProceduralMemory
 from hyperdive.pip_desktop import PipDesktopSession
 from hyperdive.protocol import ControlMode
 from hyperdive.ui_server import run_ui
@@ -61,7 +62,7 @@ def _print_bench_table(report) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="hyperdive", description="HyperDive Phase 1 CLI")
+    parser = argparse.ArgumentParser(prog="hyperdive", description="HyperDive Windows Desktop Agent CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_bench = sub.add_parser("bench", help="Run live millisecond latency benchmark")
@@ -112,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Start in active Control Mode instead of safe read-only Tutor Mode",
     )
     p_run.add_argument("--no-hud", action="store_true")
+    p_run.add_argument("--no-memory", action="store_true", help="Disable procedural skill memory replay/learning")
 
     p_mcp = sub.add_parser(
         "mcp",
@@ -123,6 +125,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Start MCP server in Control Mode (default is safe read-only Tutor Mode)",
     )
     p_mcp.add_argument("--no-hud", action="store_true")
+    p_mcp.add_argument("--no-memory", action="store_true")
+
+    p_mem = sub.add_parser("memory", help="Inspect or clear learned procedural skill memory")
+    p_mem.add_argument("action", choices=["list", "clear"], nargs="?", default="list")
+    p_mem.add_argument("--json", action="store_true")
 
     p_ui = sub.add_parser("ui", help="Launch the minimalist Desktop Companion UI")
     p_ui.add_argument("--port", type=int, default=8765)
@@ -310,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
             brain=brain,
             perception=perception,
             control_mode=mode,
+            enable_memory=not args.no_memory,
         )
         try:
             report = agent.run_goal(args.goal, max_turns=args.max_turns, tier=args.tier, verbose=True)
@@ -325,12 +333,38 @@ def main(argv: list[str] | None = None) -> int:
             control_mode=mode,
             enable_hud=not args.no_hud,
             enable_killswitch=True,
+            enable_memory=not args.no_memory,
         )
         try:
             server.serve_stdio()
         finally:
             server.close()
         return 0
+
+    if args.command == "memory":
+        mem = ProceduralMemory()
+        try:
+            if args.action == "clear":
+                mem.clear()
+                print("Cleared HyperDive procedural memory.")
+                return 0
+            stats = mem.stats()
+            skills = mem.list_skills(limit=30)
+            if args.json:
+                print(json.dumps({"stats": stats, "skills": [s.to_dict() for s in skills]}, indent=2))
+            else:
+                print(
+                    f"HyperDive Procedural Memory ({mem.db_path}) | "
+                    f"skills={stats['skills']} anchors={stats['anchors']} total_replays={stats['total_successes']}"
+                )
+                for s in skills:
+                    print(
+                        f"  [{s.skill_id[:8]}] {s.goal} (exe={s.exe or '*'}, "
+                        f"steps={len(s.steps)}, ok={s.success_count}, fail={s.fail_count}, avg={s.avg_ms:.1f}ms)"
+                    )
+            return 0
+        finally:
+            mem.close()
 
     if args.command == "ui":
         return run_ui(port=args.port, no_open=args.no_open, no_hud=args.no_hud)

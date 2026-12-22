@@ -91,11 +91,6 @@ class ActiveWindow:
     rect: Rect
     hwnd: int = 0
 
-    def signature(self) -> str:
-        """Compact 8-char content/geometry hash for speculative precondition checks."""
-        raw = f"{self.role}|{self.name}|{self.rect.x},{self.rect.y},{self.rect.w},{self.rect.h}|{int(self.sensitive)}"
-        return hashlib.blake2b(raw.encode("utf-8"), digest_size=4).hexdigest()
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "title": self.title,
@@ -148,11 +143,6 @@ class ScreenDelta:
     removed: list[int] = field(default_factory=list)
     focused_id: int | None = None
     visual_patch_attached: bool = False
-
-    def signature(self) -> str:
-        """Compact 8-char content/geometry hash for speculative precondition checks."""
-        raw = f"{self.role}|{self.name}|{self.rect.x},{self.rect.y},{self.rect.w},{self.rect.h}|{int(self.sensitive)}"
-        return hashlib.blake2b(raw.encode("utf-8"), digest_size=4).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         return {

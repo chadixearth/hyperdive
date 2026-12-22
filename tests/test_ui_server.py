@@ -104,6 +104,19 @@ def test_ui_security_headers_host_check_csrf_and_key_hygiene(tmp_path: Path) -> 
             assert r_mcp.json()["ok"] is True
             assert "get_screen_delta" in r_mcp.json()["tools"]
 
+            # Procedural memory API endpoints (GET + CSRF-protected clear).
+            r_mem = client.get("/api/memory")
+            assert r_mem.status_code == 200
+            assert "stats" in r_mem.json()
+            assert client.post("/api/memory/delete", json={"clear_all": True}).status_code == 403
+            r_mem_clr = client.post(
+                "/api/memory/delete",
+                json={"clear_all": True},
+                headers={"X-HyperDive-Token": token},
+            )
+            assert r_mem_clr.status_code == 200
+            assert r_mem_clr.json()["cleared"] is True
+
             # 5. Saving an API key writes to .env (stripping newlines) and NEVER leaks value in /api/state.
             secret = "sk-never-leak-this-987654321"
             r_save = client.post(

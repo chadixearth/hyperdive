@@ -10,6 +10,7 @@ from typing import Literal, Sequence
 import numpy as np
 
 from hyperdive.mcp_server import HyperDiveMcpServer
+from hyperdive.memory import ProceduralMemory
 from hyperdive.protocol import (
     ActiveWindow,
     ControlMode,
@@ -113,6 +114,7 @@ def test_mcp_stdio_handshake_tools_and_safety_gates() -> None:
         enable_hud=False,
         enable_killswitch=False,
         get_active_window=lambda: perc.win,
+        memory=ProceduralMemory(":memory:"),
     )
 
     requests = [
@@ -148,7 +150,18 @@ def test_mcp_stdio_handshake_tools_and_safety_gates() -> None:
     assert replies[0]["result"]["serverInfo"]["name"] == "hyperdive"
     assert replies[1]["result"] == {}
     tool_names = {t["name"] for t in replies[2]["result"]["tools"]}
-    assert {"get_screen_delta", "highlight", "act_batch", "wait_for_change", "get_status", "clear_hud", "inspect_screen"} <= tool_names
+    assert {
+        "get_screen_delta",
+        "highlight",
+        "act_batch",
+        "wait_for_change",
+        "get_status",
+        "clear_hud",
+        "inspect_screen",
+        "recall_memory",
+        "save_memory",
+        "replay_memory",
+    } <= tool_names
 
     # Verify inspect_screen returns both text metadata and an MCP image/jpeg block!
     img_reply = srv.handle_message(
@@ -184,6 +197,42 @@ def test_mcp_stdio_handshake_tools_and_safety_gates() -> None:
     assert del_res["completed"] is False
     assert del_res["halted_reason"] == "user_denied:keyword:delete"
     assert driver.events == []
+
+    # Procedural memory tools: save_memory -> recall_memory -> replay_memory in Control mode!
+    save_res = srv.call_tool(
+        "save_memory",
+        {
+            "goal": "Save settings fast",
+            "exe": "chrome.exe",
+            "steps": [{"op": "click", "target_role": "Button", "target_name": "Save changes", "target_src": "uia"}],
+            "anchors": [{"label": "Save button", "x": 460, "y": 318, "src": "visual"}],
+        },
+    )
+    assert save_res["saved"] is True
+    skill_id = save_res["skill"]["skill_id"]
+
+    rec_res = srv.call_tool("recall_memory", {"query": "save", "exe": "chrome.exe"})
+    assert len(rec_res["skills"]) == 1
+    assert len(rec_res["anchors"]) == 1
+    assert rec_res["anchors"][0]["live_xy"] == [460, 318]
+
+    rep_res = srv.call_tool("replay_memory", {"skill_id": skill_id})
+    assert rep_res["replayed"] is True
+    assert driver.events == [("click", 460, 318, "left", 1)]
+
+    # Even a manually saved skill targeting an irreversible button STILL hits hardcoded Confirm Gate!
+    danger_save = srv.call_tool(
+        "save_memory",
+        {
+            "goal": "Danger delete",
+            "exe": "chrome.exe",
+            "steps": [{"op": "click", "target_role": "Button", "target_name": "Delete account", "target_src": "uia"}],
+        },
+    )
+    danger_rep = srv.call_tool("replay_memory", {"skill_id": danger_save["skill"]["skill_id"]})
+    assert danger_rep["replayed"] is False
+    assert danger_rep["halted_reason"] == "user_denied:keyword:delete"
+    assert len(driver.events) == 1  # No extra OS click!
 
     # Last line was malformed JSON -> JSON-RPC -32700 Parse error
     assert replies[6]["error"]["code"] == -32700

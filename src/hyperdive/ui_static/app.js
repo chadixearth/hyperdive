@@ -32,8 +32,10 @@
     metaUia: document.getElementById("meta-uia"),
     metaUiaMs: document.getElementById("meta-uia-ms"),
     metaCapMs: document.getElementById("meta-cap-ms"),
+    metaMemory: document.getElementById("meta-memory"),
     btnSnapshot: document.getElementById("btn-snapshot"),
     btnClearHud: document.getElementById("btn-clear-hud"),
+    btnClearMemory: document.getElementById("btn-clear-memory"),
     pipBadge: document.getElementById("pip-badge"),
     pipAppInput: document.getElementById("pip-app-input"),
     btnPipStart: document.getElementById("btn-pip-start"),
@@ -183,6 +185,10 @@
     els.metaUia.textContent = String(snap.uia_nodes ?? 0);
     els.metaUiaMs.textContent = `${Number(snap.uia_ms || 0).toFixed(1)} ms`;
     els.metaCapMs.textContent = `${Number(snap.capture_ms || 0).toFixed(1)} ms`;
+    const memStats = (state.memory && state.memory.stats) || { skills: 0, anchors: 0 };
+    if (els.metaMemory) {
+      els.metaMemory.textContent = `${memStats.skills ?? 0} skills · ${memStats.anchors ?? 0} anchors`;
+    }
 
     if (state.input_mode && els.inputModeSelect.value !== state.input_mode) {
       els.inputModeSelect.value = state.input_mode;
@@ -260,6 +266,13 @@
     await apiPost("/api/hud/clear", {});
     await pollState();
   });
+
+  if (els.btnClearMemory) {
+    els.btnClearMemory.addEventListener("click", async () => {
+      await apiPost("/api/memory/delete", { clear_all: true });
+      await pollState();
+    });
+  }
 
   els.inputModeSelect.addEventListener("change", async () => {
     await apiPost("/api/input-mode", { input_mode: els.inputModeSelect.value });

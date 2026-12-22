@@ -28,6 +28,7 @@ from hyperdive.dpi import get_foreground_window_info
 from hyperdive.engine import PerceptionEngine
 from hyperdive.live_omni import GeminiLiveAdapter, LiveSessionConfig, OpenAiRealtimeOmniAdapter
 from hyperdive.mcp_server import HyperDiveMcpServer
+from hyperdive.memory import ProceduralMemory
 from hyperdive.pip_desktop import PipDesktopSession
 from hyperdive.protocol import AbortReason, ControlMode, EpochClock
 from hyperdive.voice import FullDuplexVoiceController
@@ -181,6 +182,7 @@ class HyperDiveUiController:
         self._perception: PerceptionEngine | None = None
         self._fallback_clock = EpochClock(initial=1)
         self._voice = FullDuplexVoiceController(self._fallback_clock)
+        self._memory = ProceduralMemory(db_path=config.repo_dir / ".hyperdive" / "memory.db")
         self._pip: PipDesktopSession | None = None
         self._last_snapshot: dict[str, Any] = {
             "active_window": {"title": "", "exe": "", "rect": [0, 0, 0, 0]},
@@ -247,6 +249,10 @@ class HyperDiveUiController:
                 "hud_enabled": self._config.enable_hud,
                 "snapshot": dict(self._last_snapshot),
                 "pip": pip_info,
+                "memory": {
+                    "stats": self._memory.stats(),
+                    "skills": [s.to_dict() for s in self._memory.list_skills(limit=8)],
+                },
                 "providers": provider_statuses(),
                 "events": list(self._events)[-40:],
                 "mcp_snippets": build_mcp_snippets(self._config.repo_dir),
@@ -324,6 +330,25 @@ class HyperDiveUiController:
         self._push_event("abort", f"Stopped active task (epoch -> {evt.epoch}).")
         return {"epoch": evt.epoch, "stopped": True}
 
+    def get_memory(self) -> dict[str, Any]:
+        return {
+            "stats": self._memory.stats(),
+            "skills": [s.to_dict() for s in self._memory.list_skills(limit=25)],
+            "anchors": [a.to_dict() for a in self._memory.search_anchors(limit=25)],
+        }
+
+    def delete_memory(self, *, skill_id: str = "", clear_all: bool = False) -> dict[str, Any]:
+        if clear_all:
+            self._memory.clear()
+            self._push_event("memory", "Cleared all learned procedural skills and app landmarks.")
+            return {"cleared": True, "stats": self._memory.stats()}
+        if not skill_id.strip():
+            raise ValueError("Provide skill_id or clear_all=true.")
+        deleted = self._memory.delete_skill(skill_id)
+        if deleted:
+            self._push_event("memory", f"Forgot learned skill {skill_id[:8]}.")
+        return {"deleted": deleted, "stats": self._memory.stats()}
+
     def clear_hud(self) -> dict[str, Any]:
         if self._perception is not None and self._perception.hud is not None:
             self._perception.hud.clear()
@@ -394,6 +419,7 @@ class HyperDiveUiController:
             perception=_StubPerc(),  # type: ignore[arg-type]
             enable_hud=False,
             enable_killswitch=False,
+            enable_memory=False,
         )
         init_res = srv.handle_message(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
@@ -449,6 +475,7 @@ class HyperDiveUiController:
                 brain=brain,
                 perception=perc,
                 control_mode=self._control_mode,
+                memory=self._memory,
             )
             try:
                 report = agent.run_goal(
@@ -531,6 +558,7 @@ class HyperDiveUiController:
                 control_mode=cur_ctrl_mode,
                 enable_hud=False,
                 enable_killswitch=False,
+                memory=self._memory,
             )
             adapter = (
                 GeminiLiveAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
@@ -558,6 +586,7 @@ class HyperDiveUiController:
 
     def close(self) -> None:
         self.stop_pip()
+        self._memory.close()
         if self._perception is not None:
             self._perception.close()
             self._perception = None
@@ -694,6 +723,10 @@ class HyperDiveUiServer:
                     self._send_json(HTTPStatus.OK, parent.controller.get_state())
                     return
 
+                if path == "/api/memory":
+                    self._send_json(HTTPStatus.OK, parent.controller.get_memory())
+                    return
+
                 if path == "/api/pip/preview.png":
                     png = parent.controller.get_pip_preview_png()
                     if not png:
@@ -747,6 +780,13 @@ class HyperDiveUiServer:
                         return
                     if path == "/api/mcp/test":
                         self._send_json(HTTPStatus.OK, parent.controller.test_mcp_handshake())
+                        return
+                    if path == "/api/memory/delete":
+                        res = parent.controller.delete_memory(
+                            skill_id=str(body.get("skill_id", "")),
+                            clear_all=bool(body.get("clear_all", False)),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
                         return
                     if path == "/api/run":
                         res = parent.controller.start_run(

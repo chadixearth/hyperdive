@@ -11,6 +11,7 @@ import httpx
 from hyperdive.agent import AgentLoop
 from hyperdive.brain import BrainRouter
 from hyperdive.config import ResolvedProvider
+from hyperdive.memory import ProceduralMemory
 from hyperdive.protocol import (
     ActiveWindow,
     ControlMode,
@@ -130,6 +131,7 @@ def test_agent_loop_runs_two_turns_and_completes_with_mode_toggle() -> None:
         enable_hud=False,
         enable_killswitch=False,
         get_active_window=lambda: fake_win,
+        memory=ProceduralMemory(":memory:"),
     )
     try:
         # Starts in safe Tutor Mode by default; physical toggle switches to Control Mode.
@@ -142,5 +144,15 @@ def test_agent_loop_runs_two_turns_and_completes_with_mode_toggle() -> None:
         assert report.final_message == "Settings saved."
         assert len(report.turns) == 2
         assert driver.actions == [("click", 460, 318, "left", 1)]
+        assert turn_counter["n"] == 2
+
+        # Second identical run replays directly from ProceduralMemory with ZERO LLM calls!
+        report2 = agent.run_goal("Save settings", max_turns=4, verbose=False)
+        assert report2.status == "done"
+        assert report2.provider == "memory"
+        assert len(report2.turns) == 1
+        assert report2.turns[0].tier_used == "memory"
+        assert turn_counter["n"] == 2  # LLM was NOT called!
+        assert len(driver.actions) == 2
     finally:
         agent.close()

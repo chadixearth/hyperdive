@@ -1,4 +1,4 @@
-"""HyperDive (Open-Skydive) Phase 1 — Sub-Second Windows Perception, HUD & Safety Core."""
+"""HyperDive (Open-Skydive) — Sub-Second Windows Desktop Computer-Use Agent."""
 
 from hyperdive.dpi import enable_per_monitor_dpi_v2
 

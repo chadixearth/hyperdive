@@ -10,6 +10,7 @@ from hyperdive.brain import BrainResponse, BrainRouter, BrainTier
 from hyperdive.engine import PerceptionEngine
 from hyperdive.executor import BatchExecutionResult, SpeculativeExecutor
 from hyperdive.input_os import InputDriver, Win32InputDriver
+from hyperdive.memory import ProceduralMemory, RecordedStep
 from hyperdive.policy import ConfirmCallback, SafetyPolicy, native_confirm_dialog
 from hyperdive.protocol import ActionOp, ControlMode, UiNode
 
@@ -52,6 +53,8 @@ class AgentLoop:
         enable_hud: bool = True,
         enable_killswitch: bool = True,
         get_active_window=None,
+        memory: ProceduralMemory | None = None,
+        enable_memory: bool = True,
     ) -> None:
         self._owns_perception = perception is None
         self.perception = perception or PerceptionEngine(
@@ -60,6 +63,10 @@ class AgentLoop:
             enable_ocr=True,
         )
         self.brain = brain
+        self._owns_memory = memory is None and enable_memory
+        self.memory: ProceduralMemory | None = (
+            memory if memory is not None else (ProceduralMemory() if enable_memory else None)
+        )
         self._mode_lock = threading.Lock()
         self._control_mode = control_mode
         self._node_map: dict[int, UiNode] = {}
@@ -120,6 +127,106 @@ class AgentLoop:
         turns: list[TurnRecord] = []
         consecutive_failures = 0
         start_epoch = self.perception.clock.current
+        recorded_steps: list[RecordedStep] = []
+        cacheable_run = True
+        start_exe = ""
+        start_title = ""
+        total_exec_ms = 0.0
+
+        # Fast-path: check Procedural Skill Memory before calling any LLM (<2 ms).
+        first_step = self.perception.step(force_full=True, update_hud=False)
+        first_hashes = self._update_node_map(first_step.delta)
+        start_exe = first_step.delta.active_window.exe
+        start_title = first_step.delta.active_window.title
+
+        if self.memory is not None:
+            matched_skill = self.memory.match_for_replay(
+                goal,
+                active_window=first_step.delta.active_window,
+            )
+            if matched_skill is not None:
+                replay_batch = self.memory.build_replay_batch(
+                    matched_skill,
+                    epoch=first_step.delta.epoch,
+                    node_map=self._node_map,
+                    active_window=first_step.delta.active_window,
+                )
+                if replay_batch is not None:
+                    win_hwnd = first_step.delta.active_window.hwnd
+                    pre_ver = (
+                        self.perception.uia._events.version_for(win_hwnd)
+                        if (self.perception.uia._events is not None and win_hwnd)
+                        else -1
+                    )
+
+                    def _replay_ui_changed() -> bool:
+                        if self.perception.uia._events is not None and win_hwnd:
+                            return self.perception.uia._events.version_for(win_hwnd) != pre_ver
+                        return False
+
+                    exec_res = self.executor.execute_batch(
+                        replay_batch,
+                        node_map=self._node_map,
+                        active_window=first_step.delta.active_window,
+                        control_mode=self.control_mode,
+                        wait_for_change_fn=_replay_ui_changed,
+                    )
+                    turns.append(
+                        TurnRecord(
+                            turn=1,
+                            epoch=first_step.delta.epoch,
+                            tier_used="memory",
+                            model=f"replay:{matched_skill.skill_id[:8]}",
+                            ttfa_ms=0.0,
+                            llm_total_ms=exec_res.total_ms,
+                            speech=replay_batch.speech,
+                            execution=exec_res,
+                        )
+                    )
+                    if exec_res.halted_reason == "epoch_interrupted":
+                        return AgentRunReport(
+                            goal=goal,
+                            provider="memory",
+                            status="aborted",
+                            control_mode=self.control_mode,
+                            turns=turns,
+                            final_message="Aborted mid-replay by hardware kill-switch/epoch change.",
+                        )
+                    if exec_res.halted_reason.startswith("user_denied"):
+                        return AgentRunReport(
+                            goal=goal,
+                            provider="memory",
+                            status="aborted",
+                            control_mode=self.control_mode,
+                            turns=turns,
+                            final_message=f"Halted: {exec_res.halted_reason}",
+                        )
+                    if exec_res.completed:
+                        if self.control_mode == ControlMode.CONTROL:
+                            self.memory.record_outcome(
+                                matched_skill.skill_id,
+                                success=True,
+                                elapsed_ms=exec_res.total_ms,
+                            )
+                        if verbose:
+                            print(
+                                f"[Memory Replay | {matched_skill.skill_id[:8]} | "
+                                f"{exec_res.total_ms:.1f}ms | 0 LLM calls] {matched_skill.goal}"
+                            )
+                        return AgentRunReport(
+                            goal=goal,
+                            provider="memory",
+                            status="done",
+                            control_mode=self.control_mode,
+                            turns=turns,
+                            final_message=(
+                                f"Replayed learned skill '{matched_skill.goal}' in "
+                                f"{exec_res.total_ms:.1f}ms (0 LLM calls)."
+                            ),
+                        )
+                    # Replay drifted or halted -> record failure so stale skills auto-decay and fall back to LLM.
+                    self.memory.record_outcome(matched_skill.skill_id, success=False)
+                    history.append(f"memory replay fallback: {exec_res.halted_reason}")
 
         for turn in range(1, max_turns + 1):
             if self.perception.clock.current != start_epoch and turn > 1:
@@ -134,15 +241,29 @@ class AgentLoop:
                         final_message=f"Aborted by {abort.reason.value}: {abort.details}",
                     )
 
-            step = self.perception.step(force_full=(turn == 1), update_hud=False)
-            node_hashes = self._update_node_map(step.delta)
+            if turn == 1 and not history:
+                step = first_step
+                node_hashes = first_hashes
+            else:
+                step = self.perception.step(force_full=(turn == 1), update_hud=False)
+                node_hashes = self._update_node_map(step.delta)
             turn_epoch = step.delta.epoch
+            memory_hints = (
+                self.memory.format_hints(
+                    goal,
+                    exe=step.delta.active_window.exe,
+                    active_window=step.delta.active_window,
+                )
+                if self.memory is not None
+                else None
+            )
 
             resp: BrainResponse = self.brain.plan_batch(
                 goal=goal,
                 delta=step.delta,
                 history=history,
                 node_hashes=node_hashes,
+                memory_hints=memory_hints or None,
                 tier=tier,
                 consecutive_failures=consecutive_failures,
             )
@@ -205,6 +326,19 @@ class AgentLoop:
                         execution=None,
                     )
                 )
+                if (
+                    self.memory is not None
+                    and self.control_mode == ControlMode.CONTROL
+                    and cacheable_run
+                    and recorded_steps
+                ):
+                    self.memory.remember_skill(
+                        goal=goal,
+                        exe=start_exe,
+                        title_hint=start_title,
+                        steps=recorded_steps,
+                        elapsed_ms=total_exec_ms,
+                    )
                 return AgentRunReport(
                     goal=goal,
                     provider=self.brain.provider.name,
@@ -295,6 +429,32 @@ class AgentLoop:
                 consecutive_failures = 0
                 ops_done = ", ".join(f"{o.op.value}:{o.status}" for o in exec_res.outcomes)
                 history.append(f"turn {turn} ok ({ops_done})")
+                total_exec_ms += exec_res.total_ms
+                if self.memory is not None and self.control_mode == ControlMode.CONTROL:
+                    for action_step, outcome in zip(batch.actions, exec_res.outcomes):
+                        if outcome.status != "executed":
+                            continue
+                        if action_step.op in (ActionOp.DONE, ActionOp.ASK_USER):
+                            continue
+                        target_node = self._node_map.get(action_step.id) if action_step.id is not None else None
+                        rec = RecordedStep.from_action_step(
+                            action_step,
+                            node=target_node,
+                            active_window=step.delta.active_window,
+                        )
+                        if rec is None:
+                            cacheable_run = False
+                        else:
+                            recorded_steps.append(rec)
+                        if target_node is not None and not target_node.sensitive and target_node.name:
+                            self.memory.remember_anchor(
+                                exe=step.delta.active_window.exe,
+                                label=target_node.name,
+                                role=target_node.role,
+                                rect=target_node.rect,
+                                active_window=step.delta.active_window,
+                                src=target_node.src,
+                            )
 
             # In Tutor mode, pause briefly after highlighting so the user can see the visual guidance.
             if self.control_mode == ControlMode.TUTOR:
@@ -311,5 +471,7 @@ class AgentLoop:
 
     def close(self) -> None:
         self.brain.close()
+        if self._owns_memory and self.memory is not None:
+            self.memory.close()
         if self._owns_perception:
             self.perception.close()

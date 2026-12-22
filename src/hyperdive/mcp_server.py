@@ -23,6 +23,7 @@ from hyperdive.dpi import get_foreground_window_info
 from hyperdive.engine import PerceptionEngine
 from hyperdive.executor import SpeculativeExecutor
 from hyperdive.input_os import InputDriver, Win32InputDriver
+from hyperdive.memory import ProceduralMemory, RecordedStep
 from hyperdive.policy import ConfirmCallback, SafetyPolicy, native_confirm_dialog
 from hyperdive.protocol import (
     ActionBatch,
@@ -189,6 +190,64 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "recall_memory",
+        "description": (
+            "Search HyperDive's local Procedural Skill & App-Landmark Memory in <1ms to retrieve "
+            "past verified workflows and known window-relative element coordinates (resolved to live "
+            "screen pixels for the active window)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": "", "description": "Task or UI landmark search text."},
+                "exe": {"type": "string", "default": "", "description": "Optional executable filter (defaults to active window)."},
+                "limit": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "save_memory",
+        "description": (
+            "Save a verified multi-step workflow and/or named window-relative UI landmark to "
+            "HyperDive's local SQLite memory so future runs can replay locally in milliseconds. "
+            "Secrets and sensitive windows are automatically refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Natural-language task label for the skill."},
+                "exe": {"type": "string", "default": "", "description": "Target executable (defaults to active window)."},
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "List of RecordedStep dicts (or ActionStep dicts with x/y converted relative to active window).",
+                },
+                "anchors": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Optional named visual/UI landmarks: {label, role?, x?, y?, rel_x?, rel_y?, src?}.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "replay_memory",
+        "description": (
+            "Re-bind a learned skill by skill_id or goal to the live screen and execute it locally "
+            "through SpeculativeExecutor + SafetyPolicy + ConfirmGate in one fast MCP call."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "skill_id": {"type": "string", "default": ""},
+                "goal": {"type": "string", "default": ""},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -243,6 +302,8 @@ class HyperDiveMcpServer:
         enable_hud: bool = True,
         enable_killswitch: bool = True,
         get_active_window: Callable | None = None,
+        memory: ProceduralMemory | None = None,
+        enable_memory: bool = True,
     ) -> None:
         self._owns_perception = perception is None
         self.perception = perception or PerceptionEngine(
@@ -250,10 +311,15 @@ class HyperDiveMcpServer:
             enable_killswitch=enable_killswitch,
             enable_ocr=True,
         )
+        self._owns_memory = memory is None and enable_memory
+        self.memory: ProceduralMemory | None = (
+            memory if memory is not None else (ProceduralMemory() if enable_memory else None)
+        )
         self._mode_lock = threading.Lock()
         self._control_mode = control_mode
         self._node_map: dict[int, UiNode] = {}
         self._last_active_window = None
+        self._get_active_window = get_active_window or get_foreground_window_info
 
         if self.perception.killswitch is not None:
             self.perception.killswitch._mode_toggle_callback = self.toggle_control_mode
@@ -265,7 +331,7 @@ class HyperDiveMcpServer:
             hud=self.perception.hud,
             killswitch=self.perception.killswitch,
             confirm_callback=confirm_callback,
-            get_active_window=get_active_window or get_foreground_window_info,
+            get_active_window=self._get_active_window,
         )
 
     @property
@@ -376,6 +442,20 @@ class HyperDiveMcpServer:
                 control_mode=self.control_mode,
                 wait_for_change_fn=_ui_changed,
             )
+            if self.memory is not None and res.completed and self.control_mode == ControlMode.CONTROL:
+                for step_act, outcome in zip(batch.actions, res.outcomes):
+                    if outcome.status != "executed" or step_act.id is None:
+                        continue
+                    node = self._node_map.get(step_act.id)
+                    if node is not None and not node.sensitive and node.name:
+                        self.memory.remember_anchor(
+                            exe=active_win.exe,
+                            label=node.name,
+                            role=node.role,
+                            rect=node.rect,
+                            active_window=active_win,
+                            src=node.src,
+                        )
             out: dict[str, Any] = {
                 "control_mode": self.control_mode.value,
                 "epoch": res.epoch,
@@ -429,7 +509,7 @@ class HyperDiveMcpServer:
             }
 
         if name == "get_status":
-            win = get_foreground_window_info()
+            win = self._get_active_window()
             abort = self.perception.clock.last_abort()
             return {
                 "epoch": self.perception.clock.current,
@@ -438,6 +518,7 @@ class HyperDiveMcpServer:
                 "active_window": win.to_dict(),
                 "cached_nodes": len(self._node_map),
                 "last_abort": abort.reason.value if abort is not None else None,
+                "memory_stats": self.memory.stats() if self.memory is not None else {"skills": 0, "anchors": 0, "total_successes": 0},
             }
 
         if name == "clear_hud":
@@ -482,6 +563,128 @@ class HyperDiveMcpServer:
                     },
                     {"type": "image", "data": b64, "mimeType": "image/jpeg"},
                 ]
+            }
+
+        if name == "recall_memory":
+            if self.memory is None:
+                return {"enabled": False, "skills": [], "anchors": []}
+            win = self._last_active_window or self._get_active_window()
+            query = str(args.get("query", "")).strip()
+            exe = str(args.get("exe", "")).strip() or win.exe
+            limit = max(1, min(20, int(args.get("limit", 5))))
+            skills = self.memory.search_skills(query, exe=exe, limit=limit) if query else self.memory.list_skills(limit=limit)
+            anchors = self.memory.search_anchors(query, exe=exe, limit=limit)
+            return {
+                "enabled": True,
+                "active_exe": win.exe,
+                "stats": self.memory.stats(),
+                "skills": [s.to_dict() for s in skills],
+                "anchors": [a.to_dict(active_window=win) for a in anchors],
+            }
+
+        if name == "save_memory":
+            if self.memory is None:
+                return {"saved": False, "reason": "memory_disabled"}
+            win = self._last_active_window or self._get_active_window()
+            exe = str(args.get("exe", "")).strip() or win.exe
+            goal = str(args.get("goal", "")).strip()
+            saved_skill = None
+            raw_steps = args.get("steps") or []
+            if goal and isinstance(raw_steps, list) and raw_steps:
+                rec_steps: list[RecordedStep] = []
+                for item in raw_steps:
+                    if not isinstance(item, dict):
+                        continue
+                    if "x" in item and "y" in item and "rel_x" not in item and not win.rect.is_empty:
+                        enriched = dict(item)
+                        enriched["target_src"] = "visual"
+                        enriched["rel_x"] = (float(item["x"]) - win.rect.x) / win.rect.w
+                        enriched["rel_y"] = (float(item["y"]) - win.rect.y) / win.rect.h
+                        rec_steps.append(RecordedStep.from_dict(enriched))
+                    else:
+                        rec_steps.append(RecordedStep.from_dict(item))
+                saved_skill = self.memory.remember_skill(
+                    goal=goal,
+                    exe=exe,
+                    title_hint=win.title,
+                    steps=rec_steps,
+                )
+
+            saved_anchors: list[dict[str, Any]] = []
+            for anc in (args.get("anchors") or []):
+                if not isinstance(anc, dict):
+                    continue
+                rel_x = float(anc["rel_x"]) if anc.get("rel_x") is not None else None
+                rel_y = float(anc["rel_y"]) if anc.get("rel_y") is not None else None
+                if (rel_x is None or rel_y is None) and anc.get("x") is not None and anc.get("y") is not None and not win.rect.is_empty:
+                    rel_x = (float(anc["x"]) - win.rect.x) / win.rect.w
+                    rel_y = (float(anc["y"]) - win.rect.y) / win.rect.h
+                saved = self.memory.remember_anchor(
+                    exe=str(anc.get("exe", "")).strip() or exe,
+                    label=str(anc.get("label", "")).strip(),
+                    role=str(anc.get("role", "VisualTarget")).strip(),
+                    rel_x=rel_x,
+                    rel_y=rel_y,
+                    src=str(anc.get("src", "visual")).strip() or "visual",
+                    active_window=win,
+                )
+                if saved is not None:
+                    saved_anchors.append(saved.to_dict(active_window=win))
+
+            return {
+                "saved": bool(saved_skill or saved_anchors),
+                "skill": saved_skill.to_dict() if saved_skill is not None else None,
+                "anchors": saved_anchors,
+            }
+
+        if name == "replay_memory":
+            if self.memory is None:
+                return {"replayed": False, "reason": "memory_disabled"}
+            step = self.perception.step(force_full=True, update_hud=False)
+            self._refresh_node_map(step.delta)
+            skill_id = str(args.get("skill_id", "")).strip()
+            goal = str(args.get("goal", "")).strip()
+            skill = (
+                self.memory.get_skill(skill_id)
+                if skill_id
+                else self.memory.match_for_replay(goal, active_window=step.delta.active_window)
+            )
+            if skill is None:
+                return {"replayed": False, "reason": "skill_not_found"}
+            batch = self.memory.build_replay_batch(
+                skill,
+                epoch=step.delta.epoch,
+                node_map=self._node_map,
+                active_window=step.delta.active_window,
+            )
+            if batch is None:
+                self.memory.record_outcome(skill.skill_id, success=False)
+                return {"replayed": False, "reason": "target_drift", "skill_id": skill.skill_id}
+            res = self.executor.execute_batch(
+                batch,
+                node_map=self._node_map,
+                active_window=step.delta.active_window,
+                control_mode=self.control_mode,
+            )
+            if self.control_mode == ControlMode.CONTROL:
+                self.memory.record_outcome(skill.skill_id, success=res.completed, elapsed_ms=res.total_ms)
+            return {
+                "replayed": res.completed,
+                "skill_id": skill.skill_id,
+                "goal": skill.goal,
+                "control_mode": self.control_mode.value,
+                "halted_reason": res.halted_reason,
+                "total_ms": round(res.total_ms, 2),
+                "outcomes": [
+                    {
+                        "index": o.index,
+                        "op": o.op.value,
+                        "status": o.status,
+                        "elapsed_ms": round(o.elapsed_ms, 2),
+                        "detail": o.detail,
+                    }
+                    for o in res.outcomes
+                ],
             }
 
         raise KeyError(f"Unknown MCP tool: {name}")
@@ -584,5 +787,7 @@ class HyperDiveMcpServer:
                 out_stream.flush()
 
     def close(self) -> None:
+        if self._owns_memory and self.memory is not None:
+            self.memory.close()
         if self._owns_perception:
             self.perception.close()

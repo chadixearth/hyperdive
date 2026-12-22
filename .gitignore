@@ -8,5 +8,6 @@ build/
 .env
 .env.*
 !.env.example
-.graphyloop/secrets.json
+.hyperdive/
+.graphyloop/
 *.log

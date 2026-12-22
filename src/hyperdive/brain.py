@@ -38,7 +38,8 @@ Rules:
 2. Always include a `highlight` before `click` so the user sees the target on the HUD.
 3. Prefer non-GUI ops (`open_app`, `hotkey`, `clipboard_set`) when faster than clicking menus.
 4. Set `mode: "done"` with `actions: [{"op": "done"}]` once the goal is complete.
-5. Never ask for or output passwords/secrets; client-side safety gates confirm irreversible actions automatically."""
+5. If `memory_hints` lists similar past workflows or known app anchors, reuse matching labels/locations to act in fewer turns.
+6. Never ask for or output passwords/secrets; client-side safety gates confirm irreversible actions automatically."""
 
 
 @dataclass(slots=True)
@@ -104,6 +105,7 @@ class BrainRouter:
         delta: ScreenDelta,
         history: Sequence[str] = (),
         node_hashes: dict[int, str] | None = None,
+        memory_hints: dict[str, Any] | None = None,
     ) -> str:
         payload: dict[str, Any] = {
             "goal": goal,
@@ -113,6 +115,8 @@ class BrainRouter:
             payload["node_hashes"] = {str(k): v for k, v in list(node_hashes.items())[:40]}
         if history:
             payload["recent_history"] = list(history)[-6:]
+        if memory_hints:
+            payload["memory_hints"] = memory_hints
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     def plan_batch(
@@ -122,6 +126,7 @@ class BrainRouter:
         delta: ScreenDelta,
         history: Sequence[str] = (),
         node_hashes: dict[int, str] | None = None,
+        memory_hints: dict[str, Any] | None = None,
         tier: BrainTier = "auto",
         consecutive_failures: int = 0,
         max_tokens: int = 450,
@@ -131,7 +136,9 @@ class BrainRouter:
             consecutive_failures=consecutive_failures,
             ambiguous_visual=delta.visual_patch_attached and len(delta.added) == 0,
         )
-        user_content = self._build_user_prompt(goal, delta, history, node_hashes)
+        user_content = self._build_user_prompt(
+            goal, delta, history, node_hashes, memory_hints=memory_hints
+        )
         request_epoch = delta.epoch
 
         if self._provider.api_style == "anthropic":

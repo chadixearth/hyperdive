@@ -1,8 +1,9 @@
 [project]
 name = "hyperdive"
 version = "0.1.0"
-description = "Open-Skydive (HyperDive) — Sub-Second Windows Desktop Computer-Use Perception, HUD & Safety Core"
-readme = "OPEN_SKYDIVE_BLUEPRINT.md"
+description = "Sub-second, model-agnostic, full-duplex Windows desktop computer-use agent with procedural memory, HUD overlay, MCP server, and PiP desktop"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "comtypes>=1.4.8",
@@ -20,6 +21,10 @@ dependencies = [
     "winrt-Windows.Security.Cryptography>=2.3.0",
     "winrt-Windows.Storage.Streams>=2.3.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/chadixearth/hyperdive"
+Repository = "https://github.com/chadixearth/hyperdive"
 
 [project.optional-dependencies]
 dev = [
