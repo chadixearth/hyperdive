@@ -56,9 +56,8 @@ class WinRtOcrEngine:
         frame_bgra: np.ndarray,
         region: Rect,
         start_id: int = 1000,
-        max_ocr_width: int = 1100,
     ) -> tuple[list[UiNode], float]:
-        """Run WinRT OCR on a single cropped rectangle of `frame_bgra` (auto-decimates large 1080p regions)."""
+        """Run WinRT OCR on a single cropped rectangle of `frame_bgra`."""
         t0 = time.perf_counter()
         h, w = frame_bgra.shape[:2]
         clipped = region.clip(w, h)
@@ -73,12 +72,6 @@ class WinRtOcrEngine:
             else:
                 raise ValueError(f"Expected HxWx4 BGRA frame, got shape {crop.shape}")
 
-        # 2x integer decimation on large (>1100px) regions cuts WinRT OCR time ~3-4x (~160ms -> ~40ms).
-        scale = 1
-        if clipped.w > max_ocr_width and clipped.h >= 32:
-            crop = crop[::2, ::2]
-            scale = 2
-
         result = self._loop.run_until_complete(self._recognize_crop_async(crop))
         nodes: list[UiNode] = []
         next_id = start_id
@@ -90,10 +83,10 @@ class WinRtOcrEngine:
             words = list(line.words)
             if not words:
                 continue
-            left = min(w_item.bounding_rect.x for w_item in words) * scale
-            top = min(w_item.bounding_rect.y for w_item in words) * scale
-            right = max(w_item.bounding_rect.x + w_item.bounding_rect.width for w_item in words) * scale
-            bottom = max(w_item.bounding_rect.y + w_item.bounding_rect.height for w_item in words) * scale
+            left = min(w_item.bounding_rect.x for w_item in words)
+            top = min(w_item.bounding_rect.y for w_item in words)
+            right = max(w_item.bounding_rect.x + w_item.bounding_rect.width for w_item in words)
+            bottom = max(w_item.bounding_rect.y + w_item.bounding_rect.height for w_item in words)
             box = Rect.from_ltrb(
                 clipped.x + int(round(left)),
                 clipped.y + int(round(top)),
