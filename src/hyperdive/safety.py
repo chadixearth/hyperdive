@@ -25,6 +25,9 @@ WM_MOUSEMOVE: Final[int] = 0x0200
 WM_QUIT: Final[int] = 0x0012
 
 VK_ESCAPE: Final[int] = 0x1B
+VK_A: Final[int] = 0x41
+CTRL_VKS: frozenset[int] = frozenset({0x11, 0xA2, 0xA3})
+SHIFT_VKS: frozenset[int] = frozenset({0x10, 0xA0, 0xA1})
 LLMHF_INJECTED: Final[int] = 0x00000001
 LLKHF_INJECTED: Final[int] = 0x00000010
 
@@ -167,20 +170,30 @@ class KillSwitchStateMachine:
         double_esc_window_ms: float = 500.0,
         mouse_threshold_px: float = 35.0,
         on_abort: Callable[[AbortEvent], None] | None = None,
+        on_mode_toggle: Callable[[], None] | None = None,
     ) -> None:
         self._clock = epoch_clock
         self._esc_window_ns = int(double_esc_window_ms * 1_000_000)
         self._mouse_threshold_px = float(mouse_threshold_px)
         self._on_abort = on_abort
+        self._on_mode_toggle = on_mode_toggle
 
         self._armed = False
         self._anchor_pos: tuple[int, int] | None = None
         self._esc_held = False
         self._last_esc_down_ns: int | None = None
+        self._ctrl_held = False
+        self._shift_held = False
+        self._toggle_a_held = False
+        self._mode_toggle_count = 0
 
     @property
     def armed(self) -> bool:
         return self._armed
+
+    @property
+    def mode_toggle_count(self) -> int:
+        return self._mode_toggle_count
 
     def arm(self, anchor_pos: tuple[int, int] | None = None) -> None:
         self._armed = True
@@ -197,7 +210,28 @@ class KillSwitchStateMachine:
         is_injected: bool,
         now_ns: int | None = None,
     ) -> AbortEvent | None:
-        if is_injected or vk_code != VK_ESCAPE:
+        # Synthetic LLKHF_INJECTED keys can NEVER trigger abort or toggle Control Mode.
+        if is_injected:
+            return None
+
+        if vk_code in CTRL_VKS:
+            self._ctrl_held = is_down
+            return None
+        if vk_code in SHIFT_VKS:
+            self._shift_held = is_down
+            return None
+        if vk_code == VK_A:
+            if not is_down:
+                self._toggle_a_held = False
+                return None
+            if not self._toggle_a_held and self._ctrl_held and self._shift_held:
+                self._toggle_a_held = True
+                self._mode_toggle_count += 1
+                if self._on_mode_toggle is not None:
+                    self._on_mode_toggle()
+            return None
+
+        if vk_code != VK_ESCAPE:
             return None
 
         ts_ns = time.perf_counter_ns() if now_ns is None else now_ns
@@ -268,10 +302,14 @@ class HardwareKillSwitch:
         double_esc_window_ms: float = 500.0,
         mouse_threshold_px: float = 35.0,
         on_abort: Callable[[AbortEvent], None] | None = None,
+        on_mode_toggle: Callable[[], None] | None = None,
     ) -> None:
         self._clock = epoch_clock
         self._user_callback = on_abort
+        self._mode_toggle_callback = on_mode_toggle
         self._release_event = threading.Event()
+        self._abort_pending = threading.Event()
+        self._mode_toggle_event = threading.Event()
         self._stop_worker = threading.Event()
         self._ready = threading.Event()
         self._start_error: BaseException | None = None
@@ -290,6 +328,7 @@ class HardwareKillSwitch:
             double_esc_window_ms=double_esc_window_ms,
             mouse_threshold_px=mouse_threshold_px,
             on_abort=self._handle_abort_from_hook,
+            on_mode_toggle=self._handle_mode_toggle_from_hook,
         )
 
     @property
@@ -298,9 +337,14 @@ class HardwareKillSwitch:
 
     def _handle_abort_from_hook(self, event: AbortEvent) -> None:
         # Never call SendInput inside an LL hook callback — wake the release worker instead.
+        self._abort_pending.set()
         self._release_event.set()
         if self._user_callback is not None:
             self._user_callback(event)
+
+    def _handle_mode_toggle_from_hook(self) -> None:
+        self._mode_toggle_event.set()
+        self._release_event.set()
 
     def arm(self) -> tuple[int, int]:
         """Arm physical mouse takeover from the current physical cursor position."""
@@ -357,8 +401,14 @@ class HardwareKillSwitch:
                 break
             if self._release_event.is_set():
                 self._release_event.clear()
-                released = release_held_modifiers()
-                self._last_release_count = len(released)
+                if self._abort_pending.is_set():
+                    self._abort_pending.clear()
+                    released = release_held_modifiers()
+                    self._last_release_count = len(released)
+                if self._mode_toggle_event.is_set():
+                    self._mode_toggle_event.clear()
+                    if self._mode_toggle_callback is not None:
+                        self._mode_toggle_callback()
 
     def _hook_loop(self) -> None:
         self._hook_tid = int(_kernel32.GetCurrentThreadId())

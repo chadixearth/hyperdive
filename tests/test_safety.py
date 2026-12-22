@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from hyperdive.protocol import AbortReason, EpochClock
-from hyperdive.safety import KillSwitchStateMachine, VK_ESCAPE
+from hyperdive.safety import KillSwitchStateMachine, VK_A, VK_ESCAPE
 
 
 def test_double_esc_triggers_within_window_and_ignores_key_repeat() -> None:
@@ -67,3 +67,29 @@ def test_physical_mouse_takeover_triggers_only_when_armed_and_over_threshold() -
     assert evt.reason == AbortReason.PHYSICAL_MOUSE
     assert evt.epoch == 2
     assert not sm.armed
+
+
+def test_ctrl_shift_a_mode_toggle_accepts_physical_and_rejects_injected() -> None:
+    clock = EpochClock(initial=1)
+    toggles: list[int] = []
+    sm = KillSwitchStateMachine(clock, on_mode_toggle=lambda: toggles.append(1))
+
+    # Synthetic LLM-injected Ctrl+Shift+A MUST be ignored!
+    sm.on_key_event(0xA2, True, is_injected=True)
+    sm.on_key_event(0xA0, True, is_injected=True)
+    sm.on_key_event(VK_A, True, is_injected=True)
+    sm.on_key_event(VK_A, False, is_injected=True)
+    assert toggles == []
+    assert sm.mode_toggle_count == 0
+
+    # Physical Ctrl+Shift+A fires exactly once (ignoring auto-repeat while held)
+    sm.on_key_event(0xA2, True, is_injected=False)
+    sm.on_key_event(0xA0, True, is_injected=False)
+    sm.on_key_event(VK_A, True, is_injected=False)
+    sm.on_key_event(VK_A, True, is_injected=False)  # auto-repeat
+    sm.on_key_event(VK_A, False, is_injected=False)
+    sm.on_key_event(0xA0, False, is_injected=False)
+    sm.on_key_event(0xA2, False, is_injected=False)
+    assert len(toggles) == 1
+    assert sm.mode_toggle_count == 1
+

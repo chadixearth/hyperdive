@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "comtypes>=1.4.8",
     "dxcam[winrt]>=0.3.0",
+    "httpx>=0.28.0",
     "numpy>=2.0.0",
     "winrt-runtime>=2.3.0",
     "winrt-Windows.Foundation>=2.3.0",

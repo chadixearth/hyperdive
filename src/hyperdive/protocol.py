@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -89,6 +91,11 @@ class ActiveWindow:
     rect: Rect
     hwnd: int = 0
 
+    def signature(self) -> str:
+        """Compact 8-char content/geometry hash for speculative precondition checks."""
+        raw = f"{self.role}|{self.name}|{self.rect.x},{self.rect.y},{self.rect.w},{self.rect.h}|{int(self.sensitive)}"
+        return hashlib.blake2b(raw.encode("utf-8"), digest_size=4).hexdigest()
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "title": self.title,
@@ -109,6 +116,11 @@ class UiNode:
     sensitive: bool = False
     focused: bool = False
     stable_key: str = ""
+
+    def signature(self) -> str:
+        """Compact 8-char content/geometry hash for speculative precondition checks."""
+        raw = f"{self.role}|{self.name}|{self.rect.x},{self.rect.y},{self.rect.w},{self.rect.h}|{int(self.sensitive)}"
+        return hashlib.blake2b(raw.encode("utf-8"), digest_size=4).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -137,6 +149,11 @@ class ScreenDelta:
     focused_id: int | None = None
     visual_patch_attached: bool = False
 
+    def signature(self) -> str:
+        """Compact 8-char content/geometry hash for speculative precondition checks."""
+        raw = f"{self.role}|{self.name}|{self.rect.x},{self.rect.y},{self.rect.w},{self.rect.h}|{int(self.sensitive)}"
+        return hashlib.blake2b(raw.encode("utf-8"), digest_size=4).hexdigest()
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "epoch": self.epoch,
@@ -164,6 +181,151 @@ class OverlayBox:
     color_rgb: tuple[int, int, int] = (0, 229, 255)
     thickness: int = 3
     fill_rgb: tuple[int, int, int] | None = None
+
+
+class ControlMode(StrEnum):
+    """Execution posture: safe read-only Tutor by default; explicit Control enables OS input."""
+
+    TUTOR = "tutor"
+    CONTROL = "control"
+
+
+class ActionOp(StrEnum):
+    """Supported hybrid GUI + OS action primitives in a speculative micro-batch."""
+
+    HIGHLIGHT = "highlight"
+    CLICK = "click"
+    DOUBLE_CLICK = "double_click"
+    RIGHT_CLICK = "right_click"
+    TYPE = "type"
+    HOTKEY = "hotkey"
+    SCROLL = "scroll"
+    WAIT_UI_CHANGE = "wait_ui_change"
+    OPEN_APP = "open_app"
+    CLIPBOARD_SET = "clipboard_set"
+    DONE = "done"
+    ASK_USER = "ask_user"
+
+
+@dataclass(frozen=True, slots=True)
+class ActionStep:
+    """Single atomic step inside an ActionBatch."""
+
+    op: ActionOp
+    id: int | None = None
+    x: int | None = None
+    y: int | None = None
+    button: Literal["left", "right", "middle"] = "left"
+    text: str = ""
+    keys: tuple[str, ...] = ()
+    delta: int = 0
+    label: str = ""
+    ms: int = 180
+    timeout_ms: int = 600
+    app: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ActionStep:
+        op_raw = str(data.get("op", "")).strip().lower()
+        op = ActionOp(op_raw)
+        raw_keys = data.get("keys") or []
+        keys = tuple(str(k).strip().lower() for k in raw_keys if str(k).strip())
+        btn = str(data.get("button", "left")).strip().lower()
+        if btn not in ("left", "right", "middle"):
+            btn = "left"
+        return cls(
+            op=op,
+            id=int(data["id"]) if data.get("id") is not None else None,
+            x=int(data["x"]) if data.get("x") is not None else None,
+            y=int(data["y"]) if data.get("y") is not None else None,
+            button=btn,  # type: ignore[arg-type]
+            text=str(data.get("text", "")),
+            keys=keys,
+            delta=int(data.get("delta", 0)),
+            label=str(data.get("label", "")),
+            ms=max(0, min(5000, int(data.get("ms", 180)))),
+            timeout_ms=max(50, min(10_000, int(data.get("timeout_ms", 600)))),
+            app=str(data.get("app", "")).strip(),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BatchPreconditions:
+    """Local state guards verified in <3ms before committing speculative actions."""
+
+    exe: str | None = None
+    title_contains: str | None = None
+    require_ids: tuple[int, ...] = ()
+    require_hashes: dict[int, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> BatchPreconditions:
+        if not data:
+            return cls()
+        exe = str(data["exe"]).strip().lower() if data.get("exe") else None
+        title = str(data["title_contains"]).strip() if data.get("title_contains") else None
+        req_ids = tuple(int(i) for i in (data.get("require_ids") or []))
+        req_hashes = {int(k): str(v).strip().lower() for k, v in (data.get("require_hashes") or {}).items()}
+        return cls(exe=exe, title_contains=title, require_ids=req_ids, require_hashes=req_hashes)
+
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_json_object(raw: str) -> dict[str, Any]:
+    text = raw.strip()
+    if not text:
+        raise ValueError("Empty LLM response; expected ActionBatch JSON object")
+    match = _JSON_FENCE_RE.search(text)
+    if match:
+        text = match.group(1).strip()
+    else:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            text = text[start : end + 1]
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object for ActionBatch, got {type(parsed).__name__}")
+    return parsed
+
+
+@dataclass(frozen=True, slots=True)
+class ActionBatch:
+    """Speculative verified action bundle matching OPEN_SKYDIVE_BLUEPRINT Section 7B."""
+
+    epoch: int
+    mode: Literal["act", "tutor", "done", "ask"]
+    speech: str
+    preconditions: BatchPreconditions
+    actions: tuple[ActionStep, ...]
+    raw_json: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], *, fallback_epoch: int = 0, raw_json: str = "") -> ActionBatch:
+        epoch = int(data.get("epoch", fallback_epoch))
+        mode_raw = str(data.get("mode", "act")).strip().lower()
+        if mode_raw not in ("act", "tutor", "done", "ask"):
+            mode_raw = "act"
+        speech = str(data.get("speech", "")).strip()
+        precond = BatchPreconditions.from_dict(data.get("preconditions"))
+        raw_actions = data.get("actions") or []
+        if not isinstance(raw_actions, list):
+            raise ValueError("ActionBatch.actions must be a list")
+        actions = tuple(ActionStep.from_dict(item) for item in raw_actions if isinstance(item, dict))
+        return cls(
+            epoch=epoch,
+            mode=mode_raw,  # type: ignore[arg-type]
+            speech=speech,
+            preconditions=precond,
+            actions=actions,
+            raw_json=raw_json,
+        )
+
+    @classmethod
+    def from_text(cls, raw: str, *, fallback_epoch: int = 0) -> ActionBatch:
+        obj = _extract_json_object(raw)
+        return cls.from_dict(obj, fallback_epoch=fallback_epoch, raw_json=raw)
 
 
 class AbortReason(StrEnum):

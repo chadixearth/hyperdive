@@ -6,12 +6,17 @@ import argparse
 import json
 import sys
 
+from hyperdive.agent import AgentLoop
 from hyperdive.bench import (
     run_benchmark,
+    run_benchmark_phase2,
     run_verify_hud,
     run_verify_killswitch,
     run_watch,
 )
+from hyperdive.brain import BrainRouter
+from hyperdive.config import provider_statuses, resolve_provider
+from hyperdive.protocol import ControlMode
 
 
 def _print_bench_table(report) -> None:
@@ -70,6 +75,31 @@ def main(argv: list[str] | None = None) -> int:
     p_watch = sub.add_parser("watch", help="Run live click-through Tutor HUD demo")
     p_watch.add_argument("--duration", type=float, default=10.0)
     p_watch.add_argument("--fps", type=float, default=8.0)
+
+    p_prov = sub.add_parser("providers", help="Show supported LLM providers and masked key status")
+    p_prov.add_argument("--json", action="store_true")
+
+    p_b2 = sub.add_parser("bench-phase2", help="Benchmark Phase 2 speculative executor & SSE cancellation")
+    p_b2.add_argument("--iterations", type=int, default=100)
+    p_b2.add_argument("--json", action="store_true")
+
+    p_run = sub.add_parser("run", help="Run HyperDive agent loop on a desktop goal (Tutor default)")
+    p_run.add_argument("goal", type=str, help="Natural language task goal")
+    p_run.add_argument(
+        "--provider",
+        default="auto",
+        help="auto | deepseek | gemini | openrouter | groq | anthropic | openai | ollama",
+    )
+    p_run.add_argument("--tier", choices=["auto", "fast", "slow"], default="auto")
+    p_run.add_argument("--fast-model", default=None)
+    p_run.add_argument("--slow-model", default=None)
+    p_run.add_argument("--max-turns", type=int, default=8)
+    p_run.add_argument(
+        "--control",
+        action="store_true",
+        help="Start in active Control Mode instead of safe read-only Tutor Mode",
+    )
+    p_run.add_argument("--no-hud", action="store_true")
 
     args = parser.parse_args(argv)
 
@@ -159,6 +189,89 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "watch":
         run_watch(duration_s=args.duration, fps=args.fps)
         return 0
+
+    if args.command == "providers":
+        rows = provider_statuses()
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            print(f"{'Provider':<12} {'Status':<12} {'Key Env':<20} {'Fast Model':<28} {'Slow Model'}")
+            print("-" * 98)
+            for row in rows:
+                print(
+                    f"{row['provider']:<12} {row['status']:<12} {row['key_env']:<20} "
+                    f"{row['fast_model']:<28} {row['slow_model']}"
+                )
+        return 0
+
+    if args.command == "bench-phase2":
+        rep = run_benchmark_phase2(iterations=args.iterations)
+        if args.json:
+            print(json.dumps(rep.to_dict(), indent=2))
+        else:
+            print("\nHyperDive Phase 2 Benchmark (Local Executor, Safety Policy & SSE Cancellation)")
+            print("-" * 82)
+            print(f"{'Metric':<34} {'p50 (ms)':>9} {'p95 (ms)':>9} {'p99 (ms)':>9} {'Target':>12}")
+            print("-" * 82)
+            print(
+                f"{'Precondition + Hash Verification':<34} "
+                f"{rep.precondition_check_ms.p50_ms:>9.3f} {rep.precondition_check_ms.p95_ms:>9.3f} "
+                f"{rep.precondition_check_ms.p99_ms:>9.3f} {'<= 3 ms':>12}"
+            )
+            print(
+                f"{'Hardcoded SafetyPolicy Eval':<34} "
+                f"{rep.policy_eval_ms.p50_ms:>9.3f} {rep.policy_eval_ms.p95_ms:>9.3f} "
+                f"{rep.policy_eval_ms.p99_ms:>9.3f} {'<= 1 ms':>12}"
+            )
+            print(
+                f"{'Speculative Micro-Action Step':<34} "
+                f"{rep.speculative_step_ms.p50_ms:>9.3f} {rep.speculative_step_ms.p95_ms:>9.3f} "
+                f"{rep.speculative_step_ms.p99_ms:>9.3f} {'<= 25 ms':>12}"
+            )
+            print("-" * 82)
+            print(
+                f"Mid-Stream SSE Epoch Cancel: {rep.mid_stream_cancel_ms:.3f} ms (<= 10 ms) "
+                f"| Ghost Actions: {rep.ghost_actions_after_cancel} "
+                f"| {'PASS' if rep.passed else 'FAIL'}"
+            )
+        return 0 if rep.passed else 1
+
+    if args.command == "run":
+        try:
+            prov = resolve_provider(
+                args.provider,
+                fast_model=args.fast_model,
+                slow_model=args.slow_model,
+            )
+        except Exception as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
+
+        mode = ControlMode.CONTROL if args.control else ControlMode.TUTOR
+        print(
+            f"HyperDive starting | provider={prov.name} (fast={prov.fast_model}, slow={prov.slow_model}) "
+            f"| mode={mode.value.upper()} | Press Ctrl+Shift+A to toggle mode | Double-Esc to abort"
+        )
+        from hyperdive.engine import PerceptionEngine
+
+        perception = PerceptionEngine(
+            enable_hud=not args.no_hud,
+            enable_killswitch=True,
+            enable_ocr=True,
+        )
+        brain = BrainRouter(prov, epoch_clock=perception.clock)
+        agent = AgentLoop(
+            brain=brain,
+            perception=perception,
+            control_mode=mode,
+        )
+        try:
+            report = agent.run_goal(args.goal, max_turns=args.max_turns, tier=args.tier, verbose=True)
+            print(f"\nResult [{report.status}]: {report.final_message}")
+            return 0 if report.status in ("done", "ask_user") else 1
+        finally:
+            agent.close()
+            perception.close()
 
     return 2
 

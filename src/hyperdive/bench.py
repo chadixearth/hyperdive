@@ -505,3 +505,181 @@ def run_watch(duration_s: float = 10.0, fps: float = 8.0) -> None:
             time.sleep(interval)
     finally:
         engine.close()
+
+
+@dataclass(slots=True)
+class Phase2BenchReport:
+    precondition_check_ms: LatencyStats
+    policy_eval_ms: LatencyStats
+    speculative_step_ms: LatencyStats
+    mid_stream_cancel_ms: float
+    ghost_actions_after_cancel: int
+    passed: bool
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def run_benchmark_phase2(iterations: int = 100) -> Phase2BenchReport:
+    """Benchmark Phase 2 local hot paths: preconditions, safety policy, speculative steps, and SSE abort."""
+    import httpx
+    from hyperdive.brain import BrainRouter
+    from hyperdive.config import ResolvedProvider
+    from hyperdive.executor import SpeculativeExecutor, verify_preconditions
+    from hyperdive.policy import SafetyPolicy
+    from hyperdive.protocol import (
+        AbortReason,
+        ActionBatch,
+        ActionOp,
+        ActionStep,
+        ActiveWindow,
+        BatchPreconditions,
+        ControlMode,
+        ScreenDelta,
+        UiNode,
+    )
+
+    class _NoopDriver:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None:
+            self.calls += 1
+
+        def type_text(self, text: str) -> None:
+            self.calls += 1
+
+        def hotkey(self, keys: Sequence[str]) -> None:
+            self.calls += 1
+
+        def scroll(self, delta: int, *, x: int | None = None, y: int | None = None) -> None:
+            self.calls += 1
+
+        def clipboard_set(self, text: str) -> None:
+            self.calls += 1
+
+        def open_app(self, app: str) -> None:
+            self.calls += 1
+
+    clock = EpochClock(initial=10)
+    win = ActiveWindow("Settings — Chrome", "chrome.exe", Rect(0, 0, 1920, 1040), hwnd=999)
+    n1 = UiNode(14, "Edit", "Search settings", Rect(400, 120, 320, 34), src="uia")
+    n2 = UiNode(15, "Button", "Save changes", Rect(1410, 880, 132, 38), src="uia")
+    node_map = {14: n1, 15: n2}
+    batch = ActionBatch(
+        epoch=10,
+        mode="act",
+        speech="Search and save.",
+        preconditions=BatchPreconditions(
+            exe="chrome.exe",
+            require_ids=(14, 15),
+            require_hashes={14: n1.signature(), 15: n2.signature()},
+        ),
+        actions=(
+            ActionStep(op=ActionOp.HIGHLIGHT, id=14, label="Search", ms=0),
+            ActionStep(op=ActionOp.CLICK, id=14),
+            ActionStep(op=ActionOp.TYPE, text="theme"),
+            ActionStep(op=ActionOp.CLICK, id=15),
+        ),
+    )
+
+    policy = SafetyPolicy()
+    driver = _NoopDriver()
+    executor = SpeculativeExecutor(
+        epoch_clock=clock,
+        policy=policy,
+        driver=driver,
+        hud=None,
+        killswitch=None,
+        confirm_callback=lambda _r: False,
+        get_active_window=lambda: win,
+    )
+
+    pre_times: list[float] = []
+    pol_times: list[float] = []
+    step_times: list[float] = []
+
+    for _ in range(iterations):
+        ok, _, p_ms = verify_preconditions(batch, active_window=win, node_map=node_map, epoch_clock=clock)
+        assert ok
+        pre_times.append(p_ms)
+
+        t_pol = time.perf_counter()
+        policy.evaluate(batch.actions[3], target_node=n2, active_window=win, control_mode=ControlMode.CONTROL)
+        pol_times.append((time.perf_counter() - t_pol) * 1000.0)
+
+        res = executor.execute_batch(
+            batch,
+            node_map=node_map,
+            active_window=win,
+            control_mode=ControlMode.CONTROL,
+            skip_highlight_sleep=True,
+        )
+        assert res.completed
+        for out in res.outcomes:
+            step_times.append(out.elapsed_ms)
+
+    # Measure mid-stream SSE epoch cancellation with zero ghost actions.
+    cancel_trigger_ns: list[int] = []
+
+    class _CancelStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"{\\"epoch\\":10,"}}]}\n\n'
+            cancel_trigger_ns.append(time.perf_counter_ns())
+            clock.bump(AbortReason.DOUBLE_ESC, details="bench-phase2-cancel")
+            yield b'data: {"choices":[{"delta":{"content":"\\"mode\\":\\"act\\"}"}}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, stream=_CancelStream()))
+    provider = ResolvedProvider(
+        name="deepseek",
+        api_style="openai",
+        base_url="https://mock.local/v1",
+        fast_model="deepseek-chat",
+        slow_model="deepseek-reasoner",
+        api_key_env=None,
+    )
+    router = BrainRouter(provider, epoch_clock=clock, transport=transport)
+    delta = ScreenDelta(
+        epoch=10,
+        ts_ms=int(time.time() * 1000),
+        screen=(1920, 1080),
+        active_window=win,
+        mode="full",
+        added=[n1, n2],
+    )
+    resp = router.plan_batch(goal="Save settings", delta=delta)
+    cancel_done_ns = time.perf_counter_ns()
+    router.close()
+    cancel_ms = round((cancel_done_ns - cancel_trigger_ns[0]) / 1_000_000.0, 3)
+
+    # Confirm stale batch executes 0 ghost clicks after cancellation.
+    before_calls = driver.calls
+    stale_res = executor.execute_batch(
+        batch,
+        node_map=node_map,
+        active_window=win,
+        control_mode=ControlMode.CONTROL,
+        skip_highlight_sleep=True,
+    )
+    ghost_actions = driver.calls - before_calls
+
+    pre_stats = summarize_latencies(pre_times)
+    pol_stats = summarize_latencies(pol_times)
+    step_stats = summarize_latencies(step_times)
+    passed = (
+        resp.cancelled
+        and not stale_res.completed
+        and ghost_actions == 0
+        and pre_stats.p95_ms <= 3.0
+        and step_stats.p95_ms <= 25.0
+        and cancel_ms <= 10.0
+    )
+    return Phase2BenchReport(
+        precondition_check_ms=pre_stats,
+        policy_eval_ms=pol_stats,
+        speculative_step_ms=step_stats,
+        mid_stream_cancel_ms=cancel_ms,
+        ghost_actions_after_cancel=ghost_actions,
+        passed=passed,
+    )

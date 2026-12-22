@@ -1,0 +1,349 @@
+"""Model-agnostic streaming BrainRouter (DeepSeek, Gemini, Claude, OpenRouter, Groq, OpenAI, Ollama)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import time
+from typing import Any, Literal, Sequence
+
+import httpx
+
+from hyperdive.config import ResolvedProvider
+from hyperdive.protocol import ActionBatch, EpochClock, ScreenDelta
+
+BrainTier = Literal["auto", "fast", "slow"]
+
+SYSTEM_PROMPT = """You are HyperDive, a sub-second Windows desktop agent.
+You receive a user goal and a compact ScreenDelta JSON listing visible UI elements with numeric `id`s and `[x, y, w, h]` coordinates.
+Respond with ONLY one valid JSON object matching this exact schema (no prose outside JSON):
+{
+  "epoch": <integer copied from ScreenDelta.epoch>,
+  "mode": "act" | "tutor" | "done" | "ask",
+  "speech": "<short <=12-word status>",
+  "preconditions": {
+    "exe": "<active_window.exe>",
+    "require_ids": [<element ids referenced by actions>],
+    "require_hashes": {"<id>": "<8-char hash if provided>"}
+  },
+  "actions": [
+    {"op": "highlight", "id": 14, "label": "Save", "ms": 150},
+    {"op": "click", "id": 14, "button": "left"},
+    {"op": "wait_ui_change", "timeout_ms": 600}
+  ]
+}
+Supported ops: highlight, click, double_click, right_click, type, hotkey, scroll, wait_ui_change, open_app, clipboard_set, done, ask_user.
+Rules:
+1. Batch 1-4 predictable consecutive steps into one speculative micro-batch when safe (e.g. highlight -> click -> type -> hotkey ["enter"]).
+2. Always include a `highlight` before `click` so the user sees the target on the HUD.
+3. Prefer non-GUI ops (`open_app`, `hotkey`, `clipboard_set`) when faster than clicking menus.
+4. Set `mode: "done"` with `actions: [{"op": "done"}]` once the goal is complete.
+5. Never ask for or output passwords/secrets; client-side safety gates confirm irreversible actions automatically."""
+
+
+@dataclass(slots=True)
+class BrainResponse:
+    """Result of one streaming LLM planning turn."""
+
+    provider: str
+    model: str
+    tier_used: Literal["fast", "slow"]
+    batch: ActionBatch | None
+    raw_text: str
+    ttfa_ms: float
+    total_ms: float
+    cancelled: bool = False
+    error: str = ""
+
+
+class BrainRouter:
+    """Streaming multi-provider LLM router with Fast/Slow escalation and epoch cancellation."""
+
+    def __init__(
+        self,
+        provider: ResolvedProvider,
+        *,
+        epoch_clock: EpochClock | None = None,
+        timeout_s: float = 25.0,
+        client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._provider = provider
+        self._clock = epoch_clock or EpochClock(initial=1)
+        self._owns_client = client is None
+        if client is not None:
+            self._client = client
+        else:
+            self._client = httpx.Client(
+                timeout=httpx.Timeout(timeout_s, connect=8.0),
+                transport=transport,
+            )
+
+    @property
+    def provider(self) -> ResolvedProvider:
+        return self._provider
+
+    def select_tier(
+        self,
+        *,
+        requested: BrainTier = "auto",
+        consecutive_failures: int = 0,
+        ambiguous_visual: bool = False,
+    ) -> tuple[Literal["fast", "slow"], str]:
+        if requested == "slow":
+            return "slow", self._provider.slow_model
+        if requested == "fast":
+            return "fast", self._provider.fast_model
+        if consecutive_failures >= 2 or ambiguous_visual:
+            return "slow", self._provider.slow_model
+        return "fast", self._provider.fast_model
+
+    def _build_user_prompt(
+        self,
+        goal: str,
+        delta: ScreenDelta,
+        history: Sequence[str] = (),
+        node_hashes: dict[int, str] | None = None,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "goal": goal,
+            "screen_delta": delta.to_dict(),
+        }
+        if node_hashes:
+            payload["node_hashes"] = {str(k): v for k, v in list(node_hashes.items())[:40]}
+        if history:
+            payload["recent_history"] = list(history)[-6:]
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    def plan_batch(
+        self,
+        *,
+        goal: str,
+        delta: ScreenDelta,
+        history: Sequence[str] = (),
+        node_hashes: dict[int, str] | None = None,
+        tier: BrainTier = "auto",
+        consecutive_failures: int = 0,
+        max_tokens: int = 450,
+    ) -> BrainResponse:
+        tier_used, model = self.select_tier(
+            requested=tier,
+            consecutive_failures=consecutive_failures,
+            ambiguous_visual=delta.visual_patch_attached and len(delta.added) == 0,
+        )
+        user_content = self._build_user_prompt(goal, delta, history, node_hashes)
+        request_epoch = delta.epoch
+
+        if self._provider.api_style == "anthropic":
+            return self._stream_anthropic(
+                model=model,
+                tier_used=tier_used,
+                user_content=user_content,
+                request_epoch=request_epoch,
+                max_tokens=max_tokens,
+            )
+        return self._stream_openai_compat(
+            model=model,
+            tier_used=tier_used,
+            user_content=user_content,
+            request_epoch=request_epoch,
+            max_tokens=max_tokens,
+        )
+
+    def _stream_openai_compat(
+        self,
+        *,
+        model: str,
+        tier_used: Literal["fast", "slow"],
+        user_content: str,
+        request_epoch: int,
+        max_tokens: int,
+    ) -> BrainResponse:
+        url = f"{self._provider.base_url}/chat/completions"
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self._provider.api_key:
+            headers["Authorization"] = f"Bearer {self._provider.api_key}"
+        for k, v in self._provider.extra_headers:
+            headers[k] = v
+
+        body: dict[str, Any] = {
+            "model": model,
+            "stream": True,
+            "temperature": 0.1,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        # Request strict JSON mode where widely supported (OpenAI/DeepSeek/Groq/Ollama).
+        if self._provider.name in ("deepseek", "openai", "groq", "ollama"):
+            body["response_format"] = {"type": "json_object"}
+
+        return self._execute_sse(
+            url=url,
+            headers=headers,
+            body=body,
+            model=model,
+            tier_used=tier_used,
+            request_epoch=request_epoch,
+            api_style="openai",
+        )
+
+    def _stream_anthropic(
+        self,
+        *,
+        model: str,
+        tier_used: Literal["fast", "slow"],
+        user_content: str,
+        request_epoch: int,
+        max_tokens: int,
+    ) -> BrainResponse:
+        url = f"{self._provider.base_url}/messages"
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "anthropic-version": "2023-06-01",
+        }
+        if self._provider.api_key:
+            headers["x-api-key"] = self._provider.api_key
+
+        body: dict[str, Any] = {
+            "model": model,
+            "stream": True,
+            "max_tokens": max_tokens,
+            "temperature": 0.1,
+            "system": SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": user_content}],
+        }
+
+        return self._execute_sse(
+            url=url,
+            headers=headers,
+            body=body,
+            model=model,
+            tier_used=tier_used,
+            request_epoch=request_epoch,
+            api_style="anthropic",
+        )
+
+    def _execute_sse(
+        self,
+        *,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        model: str,
+        tier_used: Literal["fast", "slow"],
+        request_epoch: int,
+        api_style: Literal["openai", "anthropic"],
+    ) -> BrainResponse:
+        t0 = time.perf_counter()
+        first_token_at: float | None = None
+        chunks: list[str] = []
+
+        if not self._clock.is_current(request_epoch):
+            return BrainResponse(
+                provider=self._provider.name,
+                model=model,
+                tier_used=tier_used,
+                batch=None,
+                raw_text="",
+                ttfa_ms=0.0,
+                total_ms=(time.perf_counter() - t0) * 1000.0,
+                cancelled=True,
+            )
+
+        try:
+            with self._client.stream("POST", url, headers=headers, json=body) as resp:
+                resp.raise_for_status()
+                for raw_line in resp.iter_lines():
+                    if not self._clock.is_current(request_epoch):
+                        return BrainResponse(
+                            provider=self._provider.name,
+                            model=model,
+                            tier_used=tier_used,
+                            batch=None,
+                            raw_text="".join(chunks),
+                            ttfa_ms=(
+                                (first_token_at - t0) * 1000.0 if first_token_at is not None else 0.0
+                            ),
+                            total_ms=(time.perf_counter() - t0) * 1000.0,
+                            cancelled=True,
+                        )
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    piece = self._extract_delta_text(event, api_style)
+                    if piece:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
+                        chunks.append(piece)
+        except Exception as exc:
+            # Never include headers/keys in error messages.
+            return BrainResponse(
+                provider=self._provider.name,
+                model=model,
+                tier_used=tier_used,
+                batch=None,
+                raw_text="".join(chunks),
+                ttfa_ms=(first_token_at - t0) * 1000.0 if first_token_at is not None else 0.0,
+                total_ms=(time.perf_counter() - t0) * 1000.0,
+                cancelled=False,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+        raw_text = "".join(chunks)
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        ttfa_ms = (first_token_at - t0) * 1000.0 if first_token_at is not None else total_ms
+
+        try:
+            batch = ActionBatch.from_text(raw_text, fallback_epoch=request_epoch)
+        except Exception as exc:
+            return BrainResponse(
+                provider=self._provider.name,
+                model=model,
+                tier_used=tier_used,
+                batch=None,
+                raw_text=raw_text,
+                ttfa_ms=ttfa_ms,
+                total_ms=total_ms,
+                error=f"Invalid ActionBatch JSON: {exc}",
+            )
+
+        return BrainResponse(
+            provider=self._provider.name,
+            model=model,
+            tier_used=tier_used,
+            batch=batch,
+            raw_text=raw_text,
+            ttfa_ms=ttfa_ms,
+            total_ms=total_ms,
+        )
+
+    @staticmethod
+    def _extract_delta_text(event: dict[str, Any], api_style: Literal["openai", "anthropic"]) -> str:
+        if api_style == "anthropic":
+            if event.get("type") == "content_block_delta":
+                delta = event.get("delta") or {}
+                if delta.get("type") == "text_delta":
+                    return str(delta.get("text", ""))
+            return ""
+
+        choices = event.get("choices") or []
+        if not choices:
+            return ""
+        delta = choices[0].get("delta") or {}
+        content = delta.get("content")
+        return str(content) if content else ""
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
