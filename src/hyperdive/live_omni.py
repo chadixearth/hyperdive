@@ -45,11 +45,18 @@ def encode_frame_jpeg(
     """Convert BGRA numpy screen buffer into a compact JPEG frame for 1-2 FPS Live Omni streaming."""
     t0 = time.perf_counter()
     h, w = frame_bgra.shape[:2]
-    rgb = np.ascontiguousarray(frame_bgra[:, :, 2::-1])
-    img = Image.fromarray(rgb, mode="RGB")
+    # Zero-copy C-level BGRX -> RGB decode avoids an 8MB NumPy byte-stride copy.
+    if frame_bgra.ndim == 3 and frame_bgra.shape[2] == 4 and frame_bgra.flags["C_CONTIGUOUS"]:
+        img = Image.frombuffer("RGB", (w, h), memoryview(frame_bgra), "raw", "BGRX", 0, 1)
+    else:
+        rgb = np.ascontiguousarray(frame_bgra[:, :, 2::-1])
+        img = Image.fromarray(rgb, mode="RGB")
     if w > max_width:
         scale = max_width / float(w)
-        img = img.resize((max_width, max(1, int(round(h * scale)))), Image.Resampling.BILINEAR)
+        img = img.resize(
+            (max_width, max(1, int(round(h * scale)))),
+            Image.Resampling.NEAREST,
+        )
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality, optimize=False)
     return buf.getvalue(), (time.perf_counter() - t0) * 1000.0
