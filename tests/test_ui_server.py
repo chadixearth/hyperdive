@@ -74,7 +74,7 @@ def test_ui_security_headers_host_check_csrf_and_key_hygiene(tmp_path: Path) -> 
                 == 403
             )
 
-            # 4. Valid CSRF token toggles mode and executes MCP handshake check.
+            # 4. Valid CSRF token toggles Control mode, Chat/Voice input mode, and MCP handshake.
             r_mode = client.post(
                 "/api/mode",
                 json={"mode": "control"},
@@ -82,6 +82,22 @@ def test_ui_security_headers_host_check_csrf_and_key_hygiene(tmp_path: Path) -> 
             )
             assert r_mode.status_code == 200
             assert r_mode.json()["control_mode"] == "control"
+
+            r_in = client.post(
+                "/api/input-mode",
+                json={"input_mode": "voice"},
+                headers={"X-HyperDive-Token": token},
+            )
+            assert r_in.status_code == 200
+            assert r_in.json()["input_mode"] == "voice"
+
+            r_in_chat = client.post(
+                "/api/input-mode",
+                json={"input_mode": "chat"},
+                headers={"X-HyperDive-Token": token},
+            )
+            assert r_in_chat.status_code == 200
+            assert r_in_chat.json()["input_mode"] == "chat"
 
             r_mcp = client.post("/api/mcp/test", json={}, headers={"X-HyperDive-Token": token})
             assert r_mcp.status_code == 200

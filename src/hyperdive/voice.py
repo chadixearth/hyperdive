@@ -1,0 +1,425 @@
+"""Phase 3 Full-Duplex Voice & Chat Interrupt Pipeline (Local VAD, ASR, PCM playback, DuplexGUI barge-in)."""
+
+from __future__ import annotations
+
+from collections import deque
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import io
+import threading
+import time
+from typing import Callable, Protocol
+import wave
+
+import httpx
+import numpy as np
+
+from hyperdive.protocol import AbortEvent, AbortReason, EpochClock
+
+PCM_INPUT_RATE = 16_000
+PCM_OUTPUT_RATE = 24_000
+PCM_FRAME_MS = 20
+PCM_FRAME_SAMPLES = (PCM_INPUT_RATE * PCM_FRAME_MS) // 1000  # 320 samples
+PCM_FRAME_BYTES = PCM_FRAME_SAMPLES * 2  # 640 bytes (16-bit mono LE)
+
+
+@dataclass(frozen=True, slots=True)
+class VadResult:
+    """Output of a single 20ms frame VAD pass."""
+
+    is_speech: bool
+    speech_started: bool
+    speech_ended: bool
+    rms: float
+    zcr: float
+    elapsed_ms: float
+
+
+class LocalVad:
+    """Sub-millisecond pure-NumPy adaptive RMS + zero-crossing VAD for 16kHz 16-bit mono PCM."""
+
+    def __init__(
+        self,
+        *,
+        rms_threshold: float = 0.025,
+        burst_multiplier: float = 2.8,
+        onset_frames: int = 2,
+        hangover_frames: int = 15,
+        min_zcr: float = 0.01,
+        max_zcr: float = 0.45,
+    ) -> None:
+        self._base_thresh = float(rms_threshold)
+        self._burst_mult = float(burst_multiplier)
+        self._onset_frames = max(1, int(onset_frames))
+        self._hangover_frames = max(1, int(hangover_frames))
+        self._min_zcr = float(min_zcr)
+        self._max_zcr = float(max_zcr)
+
+        self._noise_floor = rms_threshold * 0.35
+        self._in_speech = False
+        self._speech_streak = 0
+        self._silence_streak = 0
+
+    @property
+    def in_speech(self) -> bool:
+        return self._in_speech
+
+    def reset(self) -> None:
+        self._in_speech = False
+        self._speech_streak = 0
+        self._silence_streak = 0
+
+    def process_frame(self, pcm_bytes: bytes) -> VadResult:
+        t0 = time.perf_counter()
+        if not pcm_bytes or len(pcm_bytes) < 4:
+            return VadResult(False, False, False, 0.0, 0.0, (time.perf_counter() - t0) * 1000.0)
+
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        signs = samples >= 0
+        zcr = float(np.mean(signs[1:] != signs[:-1])) if samples.size > 1 else 0.0
+
+        dynamic_thresh = max(self._base_thresh, self._noise_floor * 2.4)
+        voice_like = rms >= dynamic_thresh and (self._min_zcr <= zcr <= self._max_zcr)
+        strong_burst = rms >= (dynamic_thresh * self._burst_mult) and (self._min_zcr <= zcr <= self._max_zcr)
+
+        speech_started = False
+        speech_ended = False
+
+        if voice_like:
+            self._silence_streak = 0
+            self._speech_streak += 1
+            if not self._in_speech and (strong_burst or self._speech_streak >= self._onset_frames):
+                self._in_speech = True
+                speech_started = True
+        else:
+            # Track ambient noise floor gently during silence.
+            self._noise_floor = (0.94 * self._noise_floor) + (0.06 * rms)
+            self._speech_streak = 0
+            if self._in_speech:
+                self._silence_streak += 1
+                if self._silence_streak >= self._hangover_frames:
+                    self._in_speech = False
+                    self._silence_streak = 0
+                    speech_ended = True
+
+        return VadResult(
+            is_speech=self._in_speech,
+            speech_started=speech_started,
+            speech_ended=speech_ended,
+            rms=rms,
+            zcr=zcr,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+
+class PcmPlaybackQueue:
+    """Thread-safe 24kHz PCM audio output queue with instant barge-in flush."""
+
+    def __init__(self, on_clear: Callable[[], None] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._chunks: deque[bytes] = deque()
+        self._on_clear = on_clear
+        self._flush_count = 0
+
+    @property
+    def buffered_bytes(self) -> int:
+        with self._lock:
+            return sum(len(c) for c in self._chunks)
+
+    @property
+    def flush_count(self) -> int:
+        with self._lock:
+            return self._flush_count
+
+    def enqueue(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes:
+            return
+        with self._lock:
+            self._chunks.append(pcm_bytes)
+
+    def pop(self) -> bytes | None:
+        with self._lock:
+            return self._chunks.popleft() if self._chunks else None
+
+    def clear(self) -> int:
+        with self._lock:
+            dropped = len(self._chunks)
+            self._chunks.clear()
+            self._flush_count += 1
+        if self._on_clear is not None:
+            self._on_clear()
+        return dropped
+
+
+class _WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", wintypes.WORD),
+        ("nChannels", wintypes.WORD),
+        ("nSamplesPerSec", wintypes.DWORD),
+        ("nAvgBytesPerSec", wintypes.DWORD),
+        ("nBlockAlign", wintypes.WORD),
+        ("wBitsPerSample", wintypes.WORD),
+        ("cbSize", wintypes.WORD),
+    ]
+
+
+class _WAVEHDR(ctypes.Structure):
+    _fields_ = [
+        ("lpData", ctypes.c_char_p),
+        ("dwBufferLength", wintypes.DWORD),
+        ("dwBytesRecorded", wintypes.DWORD),
+        ("dwUser", ctypes.c_size_t),
+        ("dwFlags", wintypes.DWORD),
+        ("dwLoops", wintypes.DWORD),
+        ("lpNext", ctypes.c_void_p),
+        ("reserved", ctypes.c_size_t),
+    ]
+
+
+class WinMmPcmPlayer:
+    """Zero-dependency Windows winmm.dll PCM audio output with <2ms waveOutReset barge-in."""
+
+    WAVE_MAPPER = 0xFFFFFFFF
+    WAVE_FORMAT_PCM = 1
+
+    def __init__(self, sample_rate: int = PCM_OUTPUT_RATE, channels: int = 1) -> None:
+        self._winmm = ctypes.WinDLL("winmm")
+        self._winmm.waveOutOpen.argtypes = [
+            ctypes.POINTER(wintypes.HANDLE),
+            wintypes.UINT,
+            ctypes.POINTER(_WAVEFORMATEX),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            wintypes.DWORD,
+        ]
+        self._winmm.waveOutOpen.restype = wintypes.UINT
+        self._winmm.waveOutPrepareHeader.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+        self._winmm.waveOutPrepareHeader.restype = wintypes.UINT
+        self._winmm.waveOutUnprepareHeader.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+        self._winmm.waveOutUnprepareHeader.restype = wintypes.UINT
+        self._winmm.waveOutWrite.argtypes = [wintypes.HANDLE, ctypes.POINTER(_WAVEHDR), wintypes.UINT]
+        self._winmm.waveOutWrite.restype = wintypes.UINT
+        self._winmm.waveOutReset.argtypes = [wintypes.HANDLE]
+        self._winmm.waveOutReset.restype = wintypes.UINT
+        self._winmm.waveOutClose.argtypes = [wintypes.HANDLE]
+        self._winmm.waveOutClose.restype = wintypes.UINT
+
+        self._handle = wintypes.HANDLE()
+        wfx = _WAVEFORMATEX(
+            wFormatTag=self.WAVE_FORMAT_PCM,
+            nChannels=channels,
+            nSamplesPerSec=sample_rate,
+            nAvgBytesPerSec=sample_rate * channels * 2,
+            nBlockAlign=channels * 2,
+            wBitsPerSample=16,
+            cbSize=0,
+        )
+        res = int(self._winmm.waveOutOpen(ctypes.byref(self._handle), self.WAVE_MAPPER, ctypes.byref(wfx), 0, 0, 0))
+        if res != 0:
+            raise OSError(f"waveOutOpen failed with code {res}")
+        self._lock = threading.Lock()
+        self._active_headers: list[tuple[bytes, _WAVEHDR]] = []
+
+    def play_chunk(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes or not self._handle:
+            return
+        with self._lock:
+            self._reap_finished()
+            hdr = _WAVEHDR()
+            hdr.lpData = ctypes.c_char_p(pcm_bytes)
+            hdr.dwBufferLength = len(pcm_bytes)
+            self._winmm.waveOutPrepareHeader(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._winmm.waveOutWrite(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._active_headers.append((pcm_bytes, hdr))
+
+    def _reap_finished(self) -> None:
+        WHDR_DONE = 0x00000001
+        remaining: list[tuple[bytes, _WAVEHDR]] = []
+        for buf, hdr in self._active_headers:
+            if hdr.dwFlags & WHDR_DONE:
+                self._winmm.waveOutUnprepareHeader(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            else:
+                remaining.append((buf, hdr))
+        self._active_headers = remaining
+
+    def reset(self) -> None:
+        with self._lock:
+            if self._handle:
+                self._winmm.waveOutReset(self._handle)
+                self._reap_finished()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._handle:
+                self._winmm.waveOutReset(self._handle)
+                for _buf, hdr in self._active_headers:
+                    self._winmm.waveOutUnprepareHeader(self._handle, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                self._active_headers.clear()
+                self._winmm.waveOutClose(self._handle)
+                self._handle = wintypes.HANDLE()
+
+
+class AsrBackend(Protocol):
+    """Pluggable ASR backend turning 16kHz 16-bit mono PCM into text."""
+
+    def transcribe(self, pcm_16k_mono: bytes) -> str: ...
+
+
+def pcm_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = PCM_INPUT_RATE) -> bytes:
+    """Wrap raw 16-bit mono PCM in an in-memory WAV header (zero disk I/O)."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+class WhisperHttpAsr:
+    """Fast HTTP Whisper transcription backend (Groq whisper-large-v3-turbo / OpenAI / local Whisper)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key: str | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._url = f"{base_url.rstrip('/')}/audio/transcriptions"
+        self._model = model
+        self._api_key = api_key
+        self._client = httpx.Client(timeout=15.0, transport=transport)
+
+    def transcribe(self, pcm_16k_mono: bytes) -> str:
+        wav_data = pcm_to_wav_bytes(pcm_16k_mono, PCM_INPUT_RATE)
+        headers: dict[str, str] = {}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        resp = self._client.post(
+            self._url,
+            headers=headers,
+            data={"model": self._model},
+            files={"file": ("utterance.wav", wav_data, "audio/wav")},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        return str(payload.get("text", "")).strip()
+
+    def close(self) -> None:
+        self._client.close()
+
+
+class SherpaOnnxSenseVoiceAsr:
+    """Optional offline SenseVoice-Small ASR via sherpa-onnx (zero cloud latency when installed)."""
+
+    def __init__(self, model_dir: str) -> None:
+        try:
+            import sherpa_onnx  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Local SenseVoice-Small ASR requires `sherpa-onnx` and SenseVoice model files."
+            ) from exc
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=f"{model_dir}/model.int8.onnx",
+            tokens=f"{model_dir}/tokens.txt",
+            use_itn=True,
+        )
+
+    def transcribe(self, pcm_16k_mono: bytes) -> str:
+        samples = np.frombuffer(pcm_16k_mono, dtype=np.int16).astype(np.float32) / 32768.0
+        stream = self._recognizer.create_stream()
+        stream.accept_waveform(PCM_INPUT_RATE, samples)
+        self._recognizer.decode_stream(stream)
+        return str(stream.result.text).strip()
+
+
+@dataclass(slots=True)
+class VoiceFrameEvent:
+    vad: VadResult
+    barge_in_event: AbortEvent | None = None
+    barge_in_latency_ms: float | None = None
+    transcript: str | None = None
+
+
+class FullDuplexVoiceController:
+    """DuplexGUI-grade full-duplex barge-in controller supporting BOTH voice and chat interrupts."""
+
+    def __init__(
+        self,
+        epoch_clock: EpochClock,
+        *,
+        vad: LocalVad | None = None,
+        playback: PcmPlaybackQueue | None = None,
+        asr: AsrBackend | None = None,
+        on_barge_in: Callable[[AbortEvent], None] | None = None,
+        on_utterance: Callable[[str], None] | None = None,
+    ) -> None:
+        self._clock = epoch_clock
+        self.vad = vad or LocalVad()
+        self.playback = playback or PcmPlaybackQueue()
+        self._asr = asr
+        self._on_barge_in = on_barge_in
+        self._on_utterance = on_utterance
+        self._utterance_buf = bytearray()
+        self._barge_in_armed = True
+
+    def set_barge_in_enabled(self, enabled: bool) -> None:
+        self._barge_in_armed = bool(enabled)
+
+    def submit_chat_message(self, text: str, *, interrupt_active: bool = True) -> AbortEvent | None:
+        """Accept a chat message cleanly without requiring a microphone (with optional barge-in)."""
+        clean = text.strip()
+        if not clean:
+            return None
+        abort_evt: AbortEvent | None = None
+        if interrupt_active:
+            self.playback.clear()
+            abort_evt = self._clock.bump(AbortReason.USER_VOICE, details=f"chat interrupt: {clean[:48]}")
+            if self._on_barge_in is not None:
+                self._on_barge_in(abort_evt)
+        if self._on_utterance is not None:
+            self._on_utterance(clean)
+        return abort_evt
+
+    def feed_pcm(self, pcm_frame: bytes) -> VoiceFrameEvent:
+        """Feed one 16kHz 16-bit mono PCM frame; bumps EpochClock in <1ms on speech barge-in."""
+        vad_res = self.vad.process_frame(pcm_frame)
+        barge_evt: AbortEvent | None = None
+        barge_ms: float | None = None
+        transcript: str | None = None
+
+        if vad_res.speech_started:
+            self._utterance_buf.clear()
+            if self._barge_in_armed:
+                t_start = time.perf_counter_ns()
+                self.playback.clear()
+                barge_evt = self._clock.bump(
+                    AbortReason.USER_VOICE,
+                    details="voice speech onset barge-in",
+                    triggered_perf_ns=t_start,
+                )
+                if self._on_barge_in is not None:
+                    self._on_barge_in(barge_evt)
+                barge_ms = (time.perf_counter_ns() - t_start) / 1_000_000.0
+
+        if vad_res.is_speech:
+            self._utterance_buf.extend(pcm_frame)
+
+        if vad_res.speech_ended and self._utterance_buf:
+            pcm_utterance = bytes(self._utterance_buf)
+            self._utterance_buf.clear()
+            if self._asr is not None:
+                transcript = self._asr.transcribe(pcm_utterance)
+                if transcript and self._on_utterance is not None:
+                    self._on_utterance(transcript)
+
+        return VoiceFrameEvent(
+            vad=vad_res,
+            barge_in_event=barge_evt,
+            barge_in_latency_ms=barge_ms,
+            transcript=transcript,
+        )

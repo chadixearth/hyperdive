@@ -69,6 +69,15 @@
                   <option value="anthropic">Anthropic Claude</option>
                   <option value="openai">OpenAI</option>
                   <option value="ollama">Ollama (Local)</option>
+                  <option value="gemini_live">Gemini 4 Live (WS)</option>
+                  <option value="qwen_omni">Qwen3.5-Omni (WS)</option>
+                </select>
+              </div>
+              <div class="field-inline">
+                <label for="input-mode-select">Input</label>
+                <select id="input-mode-select" class="select-input">
+                  <option value="chat">Text Chat (No Mic)</option>
+                  <option value="voice">Full-Duplex Voice</option>
                 </select>
               </div>
               <div class="field-inline">
@@ -137,6 +146,22 @@
             <div class="quick-actions">
               <button type="button" id="btn-snapshot" class="btn-secondary full-width">Capture Screen Snapshot</button>
               <button type="button" id="btn-clear-hud" class="btn-secondary full-width">Clear HUD Highlights</button>
+            </div>
+
+            <div class="pip-section">
+              <div class="card-head pip-head">
+                <h3 class="section-title">PiP Background Desktop</h3>
+                <span id="pip-badge" class="badge badge-neutral">OFF</span>
+              </div>
+              <p class="muted">Runs apps in an isolated Windows desktop without hijacking your cursor.</p>
+              <div class="pip-controls">
+                <label for="pip-app-input" class="sr-only">App command</label>
+                <input id="pip-app-input" type="text" class="text-input pip-input" value="notepad.exe" />
+                <button type="button" id="btn-pip-start" class="btn-secondary">Launch</button>
+                <button type="button" id="btn-pip-stop" class="btn-danger">Close</button>
+              </div>
+              <p id="pip-meta" class="mono-meta"></p>
+              <img id="pip-preview" class="pip-preview" alt="Isolated PiP desktop preview" hidden />
             </div>
           </aside>
         </div>

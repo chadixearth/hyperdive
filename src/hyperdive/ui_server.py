@@ -23,11 +23,14 @@ import webbrowser
 from hyperdive import __version__
 from hyperdive.agent import AgentLoop
 from hyperdive.brain import BrainRouter
-from hyperdive.config import provider_statuses, resolve_provider
+from hyperdive.config import load_env_map, provider_statuses, resolve_provider
 from hyperdive.dpi import get_foreground_window_info
 from hyperdive.engine import PerceptionEngine
+from hyperdive.live_omni import GeminiLiveAdapter, LiveSessionConfig, OpenAiRealtimeOmniAdapter
 from hyperdive.mcp_server import HyperDiveMcpServer
+from hyperdive.pip_desktop import PipDesktopSession
 from hyperdive.protocol import AbortReason, ControlMode, EpochClock
+from hyperdive.voice import FullDuplexVoiceController
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 
@@ -44,6 +47,10 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "HYPERDIVE_PROVIDER",
         "HYPERDIVE_FAST_MODEL",
         "HYPERDIVE_SLOW_MODEL",
+        "QWEN_OMNI_WS_URL",
+        "QWEN_OMNI_MODEL",
+        "QWEN_OMNI_API_KEY",
+        "HYPERDIVE_LIVE_VOICE",
     }
 )
 
@@ -164,6 +171,7 @@ class HyperDiveUiController:
         self._config = config
         self._lock = threading.Lock()
         self._control_mode = ControlMode.TUTOR
+        self._input_mode = "chat"  # "chat" (text only, no mic) | "voice" (full-duplex voice + chat)
         self._running = False
         self._active_goal = ""
         self._worker: threading.Thread | None = None
@@ -172,6 +180,8 @@ class HyperDiveUiController:
         self._event_cond = threading.Condition(self._lock)
         self._perception: PerceptionEngine | None = None
         self._fallback_clock = EpochClock(initial=1)
+        self._voice = FullDuplexVoiceController(self._fallback_clock)
+        self._pip: PipDesktopSession | None = None
         self._last_snapshot: dict[str, Any] = {
             "active_window": {"title": "", "exe": "", "rect": [0, 0, 0, 0]},
             "uia_nodes": 0,
@@ -194,6 +204,7 @@ class HyperDiveUiController:
             )
             if self._perception.killswitch is not None:
                 self._perception.killswitch._mode_toggle_callback = self.toggle_mode
+            self._voice = FullDuplexVoiceController(self._perception.clock)
         return self._perception
 
     @property
@@ -219,19 +230,68 @@ class HyperDiveUiController:
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             abort = self.clock.last_abort()
+            pip_info: dict[str, Any] = {
+                "active": bool(self._pip and self._pip.active),
+                "desktop_path": self._pip.desktop_path if (self._pip and self._pip.active) else "",
+                "pids": self._pip.pids if (self._pip and self._pip.active) else [],
+                "window_count": len(self._pip.list_windows()) if (self._pip and self._pip.active) else 0,
+            }
             return {
                 "version": __version__,
                 "running": self._running,
                 "active_goal": self._active_goal,
                 "control_mode": self._control_mode.value,
+                "input_mode": self._input_mode,
                 "epoch": self.clock.current,
                 "last_abort": abort.reason.value if abort is not None else None,
                 "hud_enabled": self._config.enable_hud,
                 "snapshot": dict(self._last_snapshot),
+                "pip": pip_info,
                 "providers": provider_statuses(),
                 "events": list(self._events)[-40:],
                 "mcp_snippets": build_mcp_snippets(self._config.repo_dir),
             }
+
+    def set_input_mode(self, mode_str: str) -> dict[str, Any]:
+        clean = mode_str.strip().lower()
+        if clean not in ("chat", "voice"):
+            raise ValueError("input_mode must be 'chat' or 'voice'")
+        with self._lock:
+            self._input_mode = clean
+        self._push_event(
+            "mode",
+            "Interaction mode set to TEXT CHAT (no microphone required)."
+            if clean == "chat"
+            else "Interaction mode set to FULL-DUPLEX VOICE + CHAT.",
+        )
+        return {"input_mode": clean}
+
+    def start_pip(self, app: str = "notepad.exe") -> dict[str, Any]:
+        clean_app = app.strip() or "notepad.exe"
+        with self._lock:
+            if self._pip is None or not self._pip.active:
+                self._pip = PipDesktopSession()
+                self._pip.start()
+            pid = self._pip.launch_app(clean_app)
+            desk = self._pip.desktop_path
+        self._push_event("pip", f"Launched '{clean_app}' (PID {pid}) inside isolated desktop {desk}.")
+        return {"active": True, "desktop_path": desk, "pid": pid}
+
+    def stop_pip(self) -> dict[str, Any]:
+        with self._lock:
+            pip = self._pip
+            self._pip = None
+        if pip is not None:
+            pip.close()
+        self._push_event("pip", "Closed isolated PiP background desktop.")
+        return {"active": False}
+
+    def get_pip_preview_png(self) -> bytes | None:
+        with self._lock:
+            pip = self._pip
+        if pip is None or not pip.active:
+            return None
+        return pip.capture_preview_png()
 
     def set_mode(self, mode_str: str) -> dict[str, Any]:
         target = ControlMode(mode_str.strip().lower())
@@ -354,14 +414,24 @@ class HyperDiveUiController:
         provider: str = "auto",
         tier: str = "auto",
         max_turns: int = 8,
+        input_mode: str | None = None,
     ) -> dict[str, Any]:
         clean_goal = goal.strip()
         if not clean_goal:
             raise ValueError("Goal cannot be empty.")
 
+        if input_mode in ("chat", "voice"):
+            with self._lock:
+                self._input_mode = input_mode
+
+        if provider in ("gemini_live", "qwen_omni"):
+            return self._start_live_omni_run(goal=clean_goal, provider=provider)
+
         with self._lock:
             if self._running:
-                raise RuntimeError("A task is already running. Press Stop first.")
+                # Chat barge-in: bump epoch to abort prior run cleanly before reporting busy.
+                self._voice.submit_chat_message(clean_goal, interrupt_active=True)
+                raise RuntimeError("Interrupted previous task — click Run again once idle.")
             resolved = resolve_provider(provider)
             self._running = True
             self._active_goal = clean_goal
@@ -420,7 +490,74 @@ class HyperDiveUiController:
         self._worker.start()
         return {"started": True, "provider": resolved.name, "model": resolved.fast_model}
 
+    def _start_live_omni_run(self, *, goal: str, provider: str) -> dict[str, Any]:
+        import asyncio
+
+        env = load_env_map(cwd=self._config.repo_dir)
+        api_key = (
+            env.get("GEMINI_API_KEY", "").strip()
+            if provider == "gemini_live"
+            else env.get("QWEN_OMNI_API_KEY", "").strip()
+        ) or None
+        if provider == "gemini_live" and not api_key:
+            raise RuntimeError(
+                "Missing API key for Gemini 4 Live: set GEMINI_API_KEY in Subscriptions & Keys (.env)."
+            )
+        ws_url = env.get("QWEN_OMNI_WS_URL", "").strip() if provider == "qwen_omni" else None
+        with self._lock:
+            if self._running:
+                raise RuntimeError("A task is already running. Press Stop first.")
+            self._running = True
+            self._active_goal = goal
+            cur_input_mode = self._input_mode
+            cur_ctrl_mode = self._control_mode
+
+        cfg = LiveSessionConfig(
+            provider="gemini_live" if provider == "gemini_live" else "qwen_omni",
+            input_mode="voice" if cur_input_mode == "voice" else "chat",
+            api_key=api_key,
+            ws_url=ws_url or None,
+            voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
+        )
+        self._push_event(
+            "run_start",
+            f"Starting Live Omni ({cfg.provider} | {cfg.input_mode.upper()} mode): {goal}",
+        )
+
+        def _live_worker() -> None:
+            perc = self._ensure_perception()
+            tool_srv = HyperDiveMcpServer(
+                perception=perc,
+                control_mode=cur_ctrl_mode,
+                enable_hud=False,
+                enable_killswitch=False,
+            )
+            adapter = (
+                GeminiLiveAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
+                if cfg.provider == "gemini_live"
+                else OpenAiRealtimeOmniAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
+            )
+            try:
+                frame = perc.capturer.grab(force_fresh=False).bgra
+                events = asyncio.run(adapter.run_chat_turn(goal, frame_bgra=frame))
+                text_out = "".join(e.text for e in events if e.kind in ("text", "output_transcript"))
+                for ev in events:
+                    if ev.kind == "tool_call":
+                        self._push_event("turn", f"Live tool {ev.tool_name}", meta={"steps": json.dumps(ev.tool_result)[:120]})
+                self._push_event("run_end", text_out or "Live turn complete.")
+            except Exception as exc:
+                self._push_event("error", f"Live Omni error: {type(exc).__name__}: {exc}")
+            finally:
+                with self._lock:
+                    self._running = False
+                    self._active_goal = ""
+
+        self._worker = threading.Thread(target=_live_worker, name="hyperdive-ui-live", daemon=True)
+        self._worker.start()
+        return {"started": True, "provider": cfg.provider, "model": cfg.resolved_model()}
+
     def close(self) -> None:
+        self.stop_pip()
         if self._perception is not None:
             self._perception.close()
             self._perception = None
@@ -557,6 +694,14 @@ class HyperDiveUiServer:
                     self._send_json(HTTPStatus.OK, parent.controller.get_state())
                     return
 
+                if path == "/api/pip/preview.png":
+                    png = parent.controller.get_pip_preview_png()
+                    if not png:
+                        self._send_bytes(HTTPStatus.NO_CONTENT, b"", "image/png", no_store=True)
+                    else:
+                        self._send_bytes(HTTPStatus.OK, png, "image/png", no_store=True)
+                    return
+
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
             def do_POST(self) -> None:  # noqa: N802
@@ -570,6 +715,18 @@ class HyperDiveUiServer:
                     body = self._read_json_body()
                     if path == "/api/mode":
                         res = parent.controller.set_mode(str(body.get("mode", "tutor")))
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/input-mode":
+                        res = parent.controller.set_input_mode(str(body.get("input_mode", "chat")))
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/pip/start":
+                        res = parent.controller.start_pip(str(body.get("app", "notepad.exe")))
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    if path == "/api/pip/stop":
+                        res = parent.controller.stop_pip()
                         self._send_json(HTTPStatus.OK, res)
                         return
                     if path == "/api/stop":
@@ -597,6 +754,7 @@ class HyperDiveUiServer:
                             provider=str(body.get("provider", "auto")),
                             tier=str(body.get("tier", "auto")),
                             max_turns=int(body.get("max_turns", 8)),
+                            input_mode=str(body.get("input_mode", "")) or None,
                         )
                         self._send_json(HTTPStatus.OK, res)
                         return

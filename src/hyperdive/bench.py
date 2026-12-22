@@ -683,3 +683,159 @@ def run_benchmark_phase2(iterations: int = 100) -> Phase2BenchReport:
         ghost_actions_after_cancel=ghost_actions,
         passed=passed,
     )
+
+
+@dataclass(slots=True)
+class Phase3BenchReport:
+    vad_frame_ms: LatencyStats
+    voice_barge_in_ms: LatencyStats
+    chat_barge_in_ms: LatencyStats
+    jpeg_1080p_encode_ms: LatencyStats
+    ghost_clicks_on_voice_barge_in: int
+    ghost_clicks_on_chat_barge_in: int
+    passed: bool
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def run_benchmark_phase3(iterations: int = 30) -> Phase3BenchReport:
+    """Benchmark Phase 3 DuplexGUI voice & chat barge-in (<=15ms, 0 ghost clicks), VAD, and Live JPEG."""
+    from hyperdive.executor import SpeculativeExecutor
+    from hyperdive.live_omni import encode_frame_jpeg
+    from hyperdive.protocol import (
+        ActionBatch,
+        ActionOp,
+        ActionStep,
+        ActiveWindow,
+        BatchPreconditions,
+        ControlMode,
+        UiNode,
+    )
+    from hyperdive.voice import FullDuplexVoiceController, LocalVad, PCM_FRAME_SAMPLES, PCM_INPUT_RATE
+
+    # Synthesize realistic 20ms silence and voiced 440Hz speech PCM frames.
+    t_axis = np.arange(PCM_FRAME_SAMPLES, dtype=np.float32) / float(PCM_INPUT_RATE)
+    silence_pcm = np.zeros(PCM_FRAME_SAMPLES, dtype=np.int16).tobytes()
+    speech_pcm = (0.35 * np.sin(2.0 * np.pi * 440.0 * t_axis) * 32767.0).astype(np.int16).tobytes()
+
+    vad_times: list[float] = []
+    voice_abort_times: list[float] = []
+    chat_abort_times: list[float] = []
+    jpeg_times: list[float] = []
+
+    vad = LocalVad()
+    for _ in range(iterations):
+        r1 = vad.process_frame(silence_pcm)
+        r2 = vad.process_frame(speech_pcm)
+        vad_times.append(r1.elapsed_ms)
+        vad_times.append(r2.elapsed_ms)
+        vad.reset()
+
+    win = ActiveWindow("Settings — Chrome", "chrome.exe", Rect(0, 0, 1920, 1040), hwnd=10)
+    n1 = UiNode(1, "Edit", "Search", Rect(200, 100, 300, 32), src="uia")
+    n2 = UiNode(2, "Button", "Save changes", Rect(500, 300, 120, 36), src="uia")
+    nodes = {1: n1, 2: n2}
+
+    ghost_voice = 0
+    ghost_chat = 0
+
+    for _ in range(iterations):
+        # 1. Mid-click voice barge-in test
+        clock = EpochClock(initial=1)
+        voice = FullDuplexVoiceController(clock)
+        voice.playback.enqueue(b"\x01\x02" * 4000)
+
+        class _VoiceInterruptDriver:
+            def __init__(self) -> None:
+                self.count = 0
+                self.barge_ms = 0.0
+
+            def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None:
+                self.count += 1
+                if self.count == 1:
+                    ev = voice.feed_pcm(speech_pcm)
+                    if ev.barge_in_latency_ms is not None:
+                        self.barge_ms = ev.barge_in_latency_ms
+
+            def type_text(self, text: str) -> None:
+                self.count += 1
+
+            def hotkey(self, keys: Sequence[str]) -> None:
+                self.count += 1
+
+            def scroll(self, delta: int, *, x: int | None = None, y: int | None = None) -> None:
+                self.count += 1
+
+            def clipboard_set(self, text: str) -> None:
+                self.count += 1
+
+            def open_app(self, app: str) -> None:
+                self.count += 1
+
+        drv = _VoiceInterruptDriver()
+        ex = SpeculativeExecutor(epoch_clock=clock, driver=drv, get_active_window=lambda: win)
+        batch = ActionBatch(
+            epoch=1,
+            mode="act",
+            speech="Click and type.",
+            preconditions=BatchPreconditions(exe="chrome.exe", require_ids=(1, 2)),
+            actions=(
+                ActionStep(op=ActionOp.CLICK, id=1),
+                ActionStep(op=ActionOp.TYPE, text="must not type"),
+                ActionStep(op=ActionOp.CLICK, id=2),
+            ),
+        )
+        res = ex.execute_batch(batch, node_map=nodes, active_window=win, control_mode=ControlMode.CONTROL)
+        assert not res.completed and res.halted_reason == "epoch_interrupted"
+        assert voice.playback.buffered_bytes == 0
+        ghost_voice += max(0, drv.count - 1)
+        voice_abort_times.append(drv.barge_ms)
+
+        # 2. Mid-click chat-only barge-in test
+        clock_c = EpochClock(initial=1)
+        voice_c = FullDuplexVoiceController(clock_c)
+
+        class _ChatInterruptDriver(_VoiceInterruptDriver):
+            def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None:
+                self.count += 1
+                if self.count == 1:
+                    t0 = time.perf_counter_ns()
+                    voice_c.submit_chat_message("stop, open calendar instead", interrupt_active=True)
+                    self.barge_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+
+        drv_c = _ChatInterruptDriver()
+        ex_c = SpeculativeExecutor(epoch_clock=clock_c, driver=drv_c, get_active_window=lambda: win)
+        res_c = ex_c.execute_batch(batch, node_map=nodes, active_window=win, control_mode=ControlMode.CONTROL)
+        assert not res_c.completed and res_c.halted_reason == "epoch_interrupted"
+        ghost_chat += max(0, drv_c.count - 1)
+        chat_abort_times.append(drv_c.barge_ms)
+
+    # 3. 1080p BGRA -> 1280px JPEG Live Omni frame encode latency
+    dummy_1080p = np.full((1080, 1920, 4), 140, dtype=np.uint8)
+    dummy_1080p[100:400, 200:900, 0] = 220
+    encode_frame_jpeg(dummy_1080p)  # warmup
+    for _ in range(min(15, iterations)):
+        _, enc_ms = encode_frame_jpeg(dummy_1080p, max_width=1280, quality=70)
+        jpeg_times.append(enc_ms)
+
+    vad_stats = summarize_latencies(vad_times)
+    voice_stats = summarize_latencies(voice_abort_times)
+    chat_stats = summarize_latencies(chat_abort_times)
+    jpeg_stats = summarize_latencies(jpeg_times)
+    passed = (
+        ghost_voice == 0
+        and ghost_chat == 0
+        and vad_stats.p95_ms <= 2.0
+        and voice_stats.p95_ms <= 15.0
+        and chat_stats.p95_ms <= 15.0
+    )
+    return Phase3BenchReport(
+        vad_frame_ms=vad_stats,
+        voice_barge_in_ms=voice_stats,
+        chat_barge_in_ms=chat_stats,
+        jpeg_1080p_encode_ms=jpeg_stats,
+        ghost_clicks_on_voice_barge_in=ghost_voice,
+        ghost_clicks_on_chat_barge_in=ghost_chat,
+        passed=passed,
+    )

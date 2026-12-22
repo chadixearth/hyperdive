@@ -1,0 +1,116 @@
+"""Unit tests for Phase 3 LocalVad, WhisperHttpAsr, and FullDuplexVoiceController voice/chat barge-in."""
+
+from __future__ import annotations
+
+import httpx
+import numpy as np
+
+from hyperdive.protocol import AbortReason, EpochClock
+from hyperdive.voice import (
+    FullDuplexVoiceController,
+    LocalVad,
+    PCM_FRAME_SAMPLES,
+    PCM_INPUT_RATE,
+    WhisperHttpAsr,
+    pcm_to_wav_bytes,
+)
+
+
+def _make_frames() -> tuple[bytes, bytes]:
+    t = np.arange(PCM_FRAME_SAMPLES, dtype=np.float32) / float(PCM_INPUT_RATE)
+    silence = np.zeros(PCM_FRAME_SAMPLES, dtype=np.int16).tobytes()
+    speech = (0.35 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16).tobytes()
+    return silence, speech
+
+
+def test_local_vad_detects_speech_onset_and_end_under_2ms() -> None:
+    silence, speech = _make_frames()
+    vad = LocalVad(onset_frames=2, hangover_frames=3)
+
+    r0 = vad.process_frame(silence)
+    assert not r0.is_speech
+    assert r0.elapsed_ms < 2.0
+
+    r1 = vad.process_frame(speech)
+    assert r1.speech_started or vad.process_frame(speech).speech_started
+    assert vad.in_speech
+
+    ended = False
+    for _ in range(5):
+        if vad.process_frame(silence).speech_ended:
+            ended = True
+            break
+    assert ended
+    assert not vad.in_speech
+
+
+def test_full_duplex_voice_barge_in_flushes_audio_bumps_epoch_and_transcribes() -> None:
+    silence, speech = _make_frames()
+    clock = EpochClock(initial=1)
+    transcripts: list[str] = []
+
+    class _FakeAsr:
+        def transcribe(self, pcm_16k_mono: bytes) -> str:
+            assert len(pcm_16k_mono) >= len(speech)
+            return "stop and open settings"
+
+    ctrl = FullDuplexVoiceController(
+        clock,
+        vad=LocalVad(onset_frames=1, hangover_frames=2),
+        asr=_FakeAsr(),
+        on_utterance=transcripts.append,
+    )
+    ctrl.playback.enqueue(b"\x10\x20" * 1000)
+    assert ctrl.playback.buffered_bytes > 0
+
+    ev_start = ctrl.feed_pcm(speech)
+    assert ev_start.barge_in_event is not None
+    assert ev_start.barge_in_event.reason == AbortReason.USER_VOICE
+    assert clock.current == 2
+    assert ctrl.playback.buffered_bytes == 0
+    assert ev_start.barge_in_latency_ms is not None and ev_start.barge_in_latency_ms <= 10.0
+
+    # Trailing silence ends utterance and runs ASR
+    ctrl.feed_pcm(silence)
+    ev_end = ctrl.feed_pcm(silence)
+    assert ev_end.transcript == "stop and open settings"
+    assert transcripts == ["stop and open settings"]
+
+
+def test_chat_only_submission_interrupts_without_microphone() -> None:
+    clock = EpochClock(initial=3)
+    got: list[str] = []
+    ctrl = FullDuplexVoiceController(clock, on_utterance=got.append)
+    ctrl.playback.enqueue(b"\x01\x02" * 500)
+
+    abort = ctrl.submit_chat_message("Open Notepad instead", interrupt_active=True)
+    assert abort is not None
+    assert abort.reason == AbortReason.USER_VOICE
+    assert clock.current == 4
+    assert ctrl.playback.buffered_bytes == 0
+    assert got == ["Open Notepad instead"]
+
+
+def test_whisper_http_asr_sends_valid_wav_and_parses_transcript() -> None:
+    _, speech = _make_frames()
+    wav_bytes = pcm_to_wav_bytes(speech)
+    assert wav_bytes[:4] == b"RIFF"
+    assert wav_bytes[8:12] == b"WAVE"
+
+    seen_auth: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_auth.append(req.headers.get("authorization", ""))
+        return httpx.Response(200, json={"text": "hello hyperdive"})
+
+    asr = WhisperHttpAsr(
+        base_url="https://api.groq.com/openai/v1",
+        model="whisper-large-v3-turbo",
+        api_key="gsk-test",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        assert asr.transcribe(speech) == "hello hyperdive"
+        assert seen_auth == ["Bearer gsk-test"]
+    finally:
+        asr.close()

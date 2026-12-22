@@ -1,0 +1,232 @@
+"""End-to-end WebSocket tests for Gemini 4 Live (chat & voice) and Qwen3.5-Omni adapters."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+import json
+
+import numpy as np
+import websockets
+
+from hyperdive.live_omni import (
+    GeminiLiveAdapter,
+    LiveSessionConfig,
+    OpenAiRealtimeOmniAdapter,
+    encode_frame_jpeg,
+)
+from hyperdive.mcp_server import HyperDiveMcpServer
+from hyperdive.protocol import (
+    ActiveWindow,
+    ControlMode,
+    EpochClock,
+    Rect,
+    ScreenDelta,
+    UiNode,
+)
+
+
+@dataclass
+class _FakeFrame:
+    backend: str = "winrt"
+
+
+@dataclass
+class _FakeStep:
+    delta: ScreenDelta
+    frame: _FakeFrame
+    uia_ms: float = 0.2
+    capture_ms: float = 1.5
+    ocr_ms: float = 0.0
+    total_ms: float = 1.7
+
+
+class _FakePerception:
+    def __init__(self) -> None:
+        self.clock = EpochClock(initial=1)
+        self.hud = None
+        self.killswitch = None
+
+        class _Cap:
+            backend = "winrt"
+
+        class _Uia:
+            _events = None
+
+        self.capturer = _Cap()
+        self.uia = _Uia()
+        self.win = ActiveWindow("Editor", "notepad.exe", Rect(0, 0, 1200, 800), hwnd=12)
+
+    def step(self, **_kw) -> _FakeStep:
+        delta = ScreenDelta(
+            epoch=self.clock.current,
+            ts_ms=1797950123456,
+            screen=(1920, 1080),
+            active_window=self.win,
+            mode="full",
+            added=[UiNode(7, "Edit", "Text Editor", Rect(40, 80, 600, 400), src="uia")],
+        )
+        return _FakeStep(delta=delta, frame=_FakeFrame())
+
+    def close(self) -> None:
+        pass
+
+
+def test_encode_frame_jpeg_resizes_and_outputs_valid_jpeg() -> None:
+    frame = np.full((1080, 1920, 4), 180, dtype=np.uint8)
+    jpeg, ms = encode_frame_jpeg(frame, max_width=1280, quality=70)
+    assert jpeg[:2] == b"\xff\xd8"  # JPEG SOI
+    assert jpeg[-2:] == b"\xff\xd9"  # JPEG EOI
+    assert ms < 200.0
+
+
+def test_gemini_live_chat_mode_websocket_tools_and_interruption() -> None:
+    async def _run() -> None:
+        received_client_msgs: list[dict] = []
+
+        async def mock_gemini_server(ws) -> None:
+            setup_msg = json.loads(await ws.recv())
+            received_client_msgs.append(setup_msg)
+            await ws.send(json.dumps({"setupComplete": {}}))
+
+            # Receive video frame + chat text
+            m1 = json.loads(await ws.recv())
+            m2 = json.loads(await ws.recv())
+            received_client_msgs.extend([m1, m2])
+
+            # Ask client to execute NON_BLOCKING get_screen_delta tool
+            await ws.send(
+                json.dumps(
+                    {
+                        "toolCall": {
+                            "functionCalls": [
+                                {"id": "fc-1", "name": "get_screen_delta", "args": {"force_full": True}}
+                            ]
+                        }
+                    }
+                )
+            )
+            tool_resp = json.loads(await ws.recv())
+            received_client_msgs.append(tool_resp)
+
+            # Simulate server interruption signal (must bump EpochClock!) then text reply + turnComplete
+            await ws.send(json.dumps({"serverContent": {"interrupted": True}}))
+            await ws.send(
+                json.dumps(
+                    {
+                        "serverContent": {
+                            "modelTurn": {"parts": [{"text": "I see Notepad open."}]},
+                            "turnComplete": True,
+                        }
+                    }
+                )
+            )
+
+        async with websockets.serve(mock_gemini_server, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            perc = _FakePerception()
+            tool_srv = HyperDiveMcpServer(
+                perception=perc,  # type: ignore[arg-type]
+                control_mode=ControlMode.TUTOR,
+                enable_hud=False,
+                enable_killswitch=False,
+                get_active_window=lambda: perc.win,
+            )
+            cfg = LiveSessionConfig(
+                provider="gemini_live",
+                input_mode="chat",
+                ws_url=f"ws://127.0.0.1:{port}",
+            )
+            adapter = GeminiLiveAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
+            frame = np.full((360, 640, 4), 100, dtype=np.uint8)
+            events = await adapter.run_chat_turn("What is on screen?", frame_bgra=frame)
+
+        # Verify Gemini 4 Live setup schema for Chat-only mode
+        setup = received_client_msgs[0]["setup"]
+        assert setup["model"] == "models/gemini-4-live"
+        assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+        assert setup["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MINIMAL"
+        assert setup["proactivity"] == {"proactiveVideo": True}
+        assert setup["tools"][0]["functionDeclarations"][0]["behavior"] == "NON_BLOCKING"
+
+        # Verify realtimeInput used `video` and `text` (never deprecated `media`)
+        assert "video" in received_client_msgs[1]["realtimeInput"]
+        assert received_client_msgs[2]["realtimeInput"]["text"] == "What is on screen?"
+
+        # Verify toolResponse was sent back with real UIA delta
+        fn_res = received_client_msgs[3]["toolResponse"]["functionResponses"][0]["response"]["result"]
+        assert fn_res["delta"]["active_window"]["exe"] == "notepad.exe"
+
+        # Verify serverContent.interrupted bumped epoch and text reply arrived
+        assert perc.clock.current == 2
+        assert any(e.kind == "interrupted" for e in events)
+        assert any(e.kind == "text" and "Notepad" in e.text for e in events)
+        assert any(e.kind == "turn_complete" for e in events)
+
+    asyncio.run(_run())
+
+
+def test_qwen_omni_realtime_adapter_websocket_flow() -> None:
+    async def _run() -> None:
+        client_msgs: list[dict] = []
+
+        async def mock_qwen_server(ws) -> None:
+            # session.update + image item + chat item + response.create
+            for _ in range(4):
+                client_msgs.append(json.loads(await ws.recv()))
+
+            # Trigger speech_started barge-in + tool call + final text + done
+            await ws.send(json.dumps({"type": "input_audio_buffer.speech_started"}))
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "call_id": "call-9",
+                        "name": "get_screen_delta",
+                        "arguments": json.dumps({"force_full": True}),
+                    }
+                )
+            )
+            client_msgs.append(json.loads(await ws.recv()))  # function_call_output
+            client_msgs.append(json.loads(await ws.recv()))  # response.create
+
+            await ws.send(json.dumps({"type": "response.text.delta", "delta": "Ready in Tutor mode."}))
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "response.audio.delta",
+                        "delta": base64.b64encode(b"\x00\x01" * 160).decode("ascii"),
+                    }
+                )
+            )
+            await ws.send(json.dumps({"type": "response.done"}))
+
+        async with websockets.serve(mock_qwen_server, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            perc = _FakePerception()
+            tool_srv = HyperDiveMcpServer(
+                perception=perc,  # type: ignore[arg-type]
+                control_mode=ControlMode.TUTOR,
+                enable_hud=False,
+                enable_killswitch=False,
+                get_active_window=lambda: perc.win,
+            )
+            cfg = LiveSessionConfig(
+                provider="qwen_omni",
+                input_mode="voice",
+                ws_url=f"ws://127.0.0.1:{port}",
+            )
+            adapter = OpenAiRealtimeOmniAdapter(cfg, epoch_clock=perc.clock, tool_server=tool_srv)
+            frame = np.full((240, 320, 4), 90, dtype=np.uint8)
+            events = await adapter.run_chat_turn("Check window", frame_bgra=frame)
+
+        assert client_msgs[0]["type"] == "session.update"
+        assert client_msgs[0]["session"]["modalities"] == ["text", "audio"]
+        assert client_msgs[4]["item"]["type"] == "function_call_output"
+        assert perc.clock.current == 2
+        assert adapter.playback.buffered_bytes == 320
+        assert any(e.kind == "text" and "Tutor mode" in e.text for e in events)
+        assert any(e.kind == "turn_complete" for e in events)
+
+    asyncio.run(_run())

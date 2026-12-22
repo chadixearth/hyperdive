@@ -18,9 +18,14 @@ Windows-first, sub-second, model-agnostic desktop computer-use engine implementi
 - **Hardcoded Client-Side Safety Policy (`src/hyperdive/policy.py`)**: Safe read-only **Tutor Mode** default, plus an unbypassable Win32 `MessageBoxW` (`MB_DEFBUTTON2`, defaulting to **No**) **Confirm Gate** for irreversible keywords (`pay`, `checkout`, `delete`, `send`, `publish`, etc.), password/sensitive fields, banking/password-manager windows, elevated tools, and destructive shell commands.
 - **Native Win32 Hands (`src/hyperdive/input_os.py`)**: Virtual-desktop `SendInput` mouse/Unicode keyboard/hotkey driver (`try/finally` modifier release) + instant `clipboard_set` & `open_app`.
 
-### Desktop Companion UI & ToS-Clean MCP Subscription Server
-- **Desktop Companion UI (`hyperdive ui`, `src/hyperdive/ui_server.py`)**: Hardened `127.0.0.1` HTTP app (Edge `--app` floating window with strict CSP, DNS-rebinding Host check, CSRF token, zero `.innerHTML`, and masked `.env` key editor).
+### Phase 3 — Full-Duplex Voice, Chat-Only Mode & Live Omni WebSockets
+- **Full-Duplex VAD, ASR & Barge-In (`src/hyperdive/voice.py`)**: Pure-NumPy sub-millisecond adaptive VAD, WinMM PCM audio player with instant `waveOutReset` barge-in flush, pluggable Whisper HTTP / optional `sherpa-onnx` SenseVoice-Small ASR, and unified **`< 15 ms` voice & chat barge-in** (`0` ghost clicks).
+- **Live Omni Adapters (`src/hyperdive/live_omni.py`)**: Raw WebSocket adapters for **Gemini 4 Live (`gemini-4-live`, `v1beta`, `thinkingLevel=MINIMAL`, `proactiveVideo=True`, `NON_BLOCKING` tools)** and **Qwen3.5-Omni / MiniCPM-o 4.5** — supporting **both Chat-only (`--mode chat`, no mic required) and Full-Voice (`--mode voice`)**.
+
+### Phase 4 — Desktop Companion UI, ToS-Clean MCP Server & Background PiP Desktop
+- **Desktop Companion UI (`hyperdive ui`, `src/hyperdive/ui_server.py`)**: Hardened `127.0.0.1` HTTP app (Edge `--app` floating window with strict CSP, DNS-rebinding Host check, CSRF token, zero `.innerHTML`, Chat/Voice selector, masked `.env` key editor, and live PiP preview).
 - **MCP Stdio Server (`hyperdive mcp`, `src/hyperdive/mcp_server.py`)**: Standard JSON-RPC 2.0 MCP server exposing `get_screen_delta`, `highlight`, `act_batch`, `wait_for_change`, `get_status`, and `clear_hud` so your official subscribed tools (**Antigravity, Claude Code, Codex CLI, Gemini CLI**) drive HyperDive cleanly without OAuth scraping or token proxying.
+- **UFO2-Style Background PiP Desktop (`hyperdive pip`, `src/hyperdive/pip_desktop.py`)**: Launches autonomous jobs inside an isolated Win32 secondary desktop (`CreateDesktopW` + `CreateProcessW(lpDesktop)` + `PrintWindow` preview) so your real cursor is never hijacked.
 
 ## Quick Start (Windows PowerShell)
 
@@ -34,12 +39,15 @@ uv run hyperdive ui
 # 3. Or run as a ToS-clean MCP stdio server for Antigravity / Claude Code / Codex / Gemini CLI
 uv run hyperdive mcp
 
-# 4. Run tests and local latency/safety benchmarks
+# 4. Run Phase 3 Live Omni in Chat-only mode (no mic needed) or Voice mode
+uv run hyperdive live --provider gemini_live --mode chat --prompt "What is on my screen?"
+
+# 5. Launch an app inside an isolated PiP background desktop
+uv run hyperdive pip --app notepad.exe --duration 5
+
+# 6. Run full test suite and Phase 1 / 2 / 3 benchmarks
 uv run pytest -v
 uv run hyperdive verify-all --iterations 40
 uv run hyperdive bench-phase2
-
-# 5. CLI mode (optional)
-uv run hyperdive providers
-uv run hyperdive run "Open Notepad and type Hello HyperDive" --provider auto
+uv run hyperdive bench-phase3
 ```

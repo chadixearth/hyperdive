@@ -3,20 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+from pathlib import Path
 import sys
+import time
 
 from hyperdive.agent import AgentLoop
 from hyperdive.bench import (
     run_benchmark,
     run_benchmark_phase2,
+    run_benchmark_phase3,
     run_verify_hud,
     run_verify_killswitch,
     run_watch,
 )
 from hyperdive.brain import BrainRouter
-from hyperdive.config import provider_statuses, resolve_provider
+from hyperdive.config import load_env_map, provider_statuses, resolve_provider
+from hyperdive.live_omni import (
+    GeminiLiveAdapter,
+    LiveSessionConfig,
+    OpenAiRealtimeOmniAdapter,
+)
 from hyperdive.mcp_server import HyperDiveMcpServer
+from hyperdive.pip_desktop import PipDesktopSession
 from hyperdive.protocol import ControlMode
 from hyperdive.ui_server import run_ui
 
@@ -118,6 +128,24 @@ def main(argv: list[str] | None = None) -> int:
     p_ui.add_argument("--port", type=int, default=8765)
     p_ui.add_argument("--no-open", action="store_true", help="Start HTTP server without opening window")
     p_ui.add_argument("--no-hud", action="store_true", help="Run UI without desktop overlay HUD")
+
+    p_b3 = sub.add_parser("bench-phase3", help="Benchmark Phase 3 voice/chat barge-in, VAD & Live JPEG")
+    p_b3.add_argument("--iterations", type=int, default=30)
+    p_b3.add_argument("--json", action="store_true")
+
+    p_live = sub.add_parser("live", help="Run Phase 3 Live Omni session (supports Chat-only or Voice mode)")
+    p_live.add_argument("--provider", choices=["gemini_live", "qwen_omni"], default="gemini_live")
+    p_live.add_argument("--mode", choices=["chat", "voice"], default="chat", help="chat (text only, no mic) or voice")
+    p_live.add_argument("--prompt", default="", help="Single chat turn prompt (omit for interactive chat REPL)")
+    p_live.add_argument("--ws-url", default=None)
+    p_live.add_argument("--model", default="")
+    p_live.add_argument("--control", action="store_true")
+    p_live.add_argument("--no-hud", action="store_true")
+
+    p_pip = sub.add_parser("pip", help="Launch an app inside an isolated UFO2 PiP background Windows desktop")
+    p_pip.add_argument("--app", default="notepad.exe", help="Executable command line to launch in PiP desktop")
+    p_pip.add_argument("--duration", type=float, default=5.0)
+    p_pip.add_argument("--screenshot", default="", help="Optional PNG path to save a PiP window capture")
 
     args = parser.parse_args(argv)
 
@@ -306,6 +334,111 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "ui":
         return run_ui(port=args.port, no_open=args.no_open, no_hud=args.no_hud)
+
+    if args.command == "bench-phase3":
+        rep = run_benchmark_phase3(iterations=args.iterations)
+        if args.json:
+            print(json.dumps(rep.to_dict(), indent=2))
+        else:
+            print("\nHyperDive Phase 3 Benchmark (Full-Duplex VAD, Voice/Chat Barge-In & Live JPEG)")
+            print("-" * 82)
+            print(f"{'Metric':<34} {'p50 (ms)':>9} {'p95 (ms)':>9} {'p99 (ms)':>9} {'Target':>12}")
+            print("-" * 82)
+            print(
+                f"{'Local VAD (20ms 16kHz PCM)':<34} "
+                f"{rep.vad_frame_ms.p50_ms:>9.3f} {rep.vad_frame_ms.p95_ms:>9.3f} "
+                f"{rep.vad_frame_ms.p99_ms:>9.3f} {'<= 2 ms':>12}"
+            )
+            print(
+                f"{'Mid-Click Voice Barge-In Abort':<34} "
+                f"{rep.voice_barge_in_ms.p50_ms:>9.3f} {rep.voice_barge_in_ms.p95_ms:>9.3f} "
+                f"{rep.voice_barge_in_ms.p99_ms:>9.3f} {'<= 15 ms':>12}"
+            )
+            print(
+                f"{'Mid-Click Chat Barge-In Abort':<34} "
+                f"{rep.chat_barge_in_ms.p50_ms:>9.3f} {rep.chat_barge_in_ms.p95_ms:>9.3f} "
+                f"{rep.chat_barge_in_ms.p99_ms:>9.3f} {'<= 15 ms':>12}"
+            )
+            print(
+                f"{'1080p -> 1280px Live JPEG Encode':<34} "
+                f"{rep.jpeg_1080p_encode_ms.p50_ms:>9.3f} {rep.jpeg_1080p_encode_ms.p95_ms:>9.3f} "
+                f"{rep.jpeg_1080p_encode_ms.p99_ms:>9.3f} {'<= 15 ms':>12}"
+            )
+            print("-" * 82)
+            print(
+                f"Ghost Clicks: voice={rep.ghost_clicks_on_voice_barge_in}, "
+                f"chat={rep.ghost_clicks_on_chat_barge_in} | {'PASS' if rep.passed else 'FAIL'}"
+            )
+        return 0 if rep.passed else 1
+
+    if args.command == "live":
+        env = load_env_map()
+        api_key = (
+            env.get("GEMINI_API_KEY", "").strip()
+            if args.provider == "gemini_live"
+            else env.get("QWEN_OMNI_API_KEY", "").strip()
+        ) or None
+        ws_url = args.ws_url or (env.get("QWEN_OMNI_WS_URL", "").strip() if args.provider == "qwen_omni" else None) or None
+        cfg = LiveSessionConfig(
+            provider=args.provider,
+            input_mode=args.mode,
+            model=args.model or (env.get("QWEN_OMNI_MODEL", "") if args.provider == "qwen_omni" else ""),
+            api_key=api_key,
+            ws_url=ws_url,
+            voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
+        )
+        mode = ControlMode.CONTROL if args.control else ControlMode.TUTOR
+        tool_srv = HyperDiveMcpServer(control_mode=mode, enable_hud=not args.no_hud, enable_killswitch=True)
+        adapter = (
+            GeminiLiveAdapter(cfg, epoch_clock=tool_srv.perception.clock, tool_server=tool_srv)
+            if args.provider == "gemini_live"
+            else OpenAiRealtimeOmniAdapter(cfg, epoch_clock=tool_srv.perception.clock, tool_server=tool_srv)
+        )
+        try:
+            prompt = args.prompt.strip()
+            if not prompt:
+                print(f"HyperDive Live ({args.provider} | {args.mode.upper()} mode). Type a prompt and press Enter:")
+                prompt = input("> ").strip()
+            if not prompt:
+                return 0
+            frame = tool_srv.perception.capturer.grab(force_fresh=False).bgra
+            evts = asyncio.run(adapter.run_chat_turn(prompt, frame_bgra=frame))
+            for ev in evts:
+                if ev.kind in ("text", "output_transcript"):
+                    print(ev.text, end="", flush=True)
+                elif ev.kind == "tool_call":
+                    print(f"\n[tool:{ev.tool_name}] {json.dumps(ev.tool_result)}")
+            print()
+            return 0
+        except Exception as exc:
+            print(f"Live session error: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            tool_srv.close()
+
+    if args.command == "pip":
+        session = PipDesktopSession()
+        try:
+            session.start()
+            pid = session.launch_app(args.app)
+            print(f"PiP desktop '{session.desktop_path}' started | launched '{args.app}' (PID {pid})")
+            time.sleep(min(1.0, max(0.2, args.duration)))
+            wins = session.list_windows()
+            print(f"Visible PiP windows: {[w.to_dict() for w in wins]}")
+            if args.screenshot:
+                png = session.capture_preview_png()
+                if png:
+                    Path(args.screenshot).write_bytes(png)
+                    print(f"Saved PiP preview ({len(png)} bytes) to {args.screenshot}")
+            remaining = max(0.0, args.duration - 1.0)
+            if remaining > 0:
+                time.sleep(remaining)
+            return 0
+        except Exception as exc:
+            print(f"PiP error: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            session.close()
 
     return 2
 

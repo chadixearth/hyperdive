@@ -1,0 +1,530 @@
+"""Phase 3 Live Omni WebSocket adapters: Gemini 4 Live (`v1beta`) & Qwen3.5-Omni / MiniCPM-o 4.5.
+
+Supports BOTH `input_mode="chat"` (text chat + live screen frames, zero microphone required)
+and `input_mode="voice"` (full-duplex 16kHz PCM mic + 24kHz PCM audio output + barge-in).
+All tool calls route through HyperDive's safety-gated MCP/Executor layer (Tutor default + Confirm Gate).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass, field
+import io
+import json
+import time
+from typing import Any, Awaitable, Callable, Literal
+
+import numpy as np
+from PIL import Image
+import websockets
+
+from hyperdive.mcp_server import HyperDiveMcpServer, MCP_TOOLS
+from hyperdive.protocol import AbortReason, EpochClock
+from hyperdive.voice import PcmPlaybackQueue
+
+GEMINI_LIVE_WS_BASE = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+
+LIVE_SYSTEM_INSTRUCTION = (
+    "You are HyperDive, a realtime Windows desktop co-pilot watching the user's screen. "
+    "Use `get_screen_delta` to inspect exact UI element IDs and coordinates, `highlight` to "
+    "visually guide the user on the capture-excluded HUD, and `act_batch` to execute short "
+    "speculative micro-batches with preconditions. Keep spoken/text updates brief and direct."
+)
+
+
+def encode_frame_jpeg(
+    frame_bgra: np.ndarray,
+    *,
+    max_width: int = 1280,
+    quality: int = 70,
+) -> tuple[bytes, float]:
+    """Convert BGRA numpy screen buffer into a compact JPEG frame for 1-2 FPS Live Omni streaming."""
+    t0 = time.perf_counter()
+    h, w = frame_bgra.shape[:2]
+    rgb = np.ascontiguousarray(frame_bgra[:, :, 2::-1])
+    img = Image.fromarray(rgb, mode="RGB")
+    if w > max_width:
+        scale = max_width / float(w)
+        img = img.resize((max_width, max(1, int(round(h * scale)))), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=False)
+    return buf.getvalue(), (time.perf_counter() - t0) * 1000.0
+
+
+@dataclass(slots=True)
+class LiveSessionConfig:
+    """Configuration for a Gemini 4 Live or Qwen3.5-Omni / MiniCPM-o Live session."""
+
+    provider: Literal["gemini_live", "qwen_omni"] = "gemini_live"
+    input_mode: Literal["chat", "voice"] = "chat"
+    response_modality: Literal["TEXT", "AUDIO"] | None = None
+    model: str = ""
+    api_key: str | None = None
+    ws_url: str | None = None
+    voice_name: str = "Kore"
+    thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] = "MINIMAL"
+    proactive_video: bool = True
+    video_fps: float = 1.0
+    system_instruction: str = LIVE_SYSTEM_INSTRUCTION
+
+    def resolved_modality(self) -> Literal["TEXT", "AUDIO"]:
+        if self.response_modality is not None:
+            return self.response_modality
+        return "AUDIO" if self.input_mode == "voice" else "TEXT"
+
+    def resolved_model(self) -> str:
+        if self.model:
+            return self.model
+        return "gemini-4-live" if self.provider == "gemini_live" else "Qwen/Qwen3.5-Omni"
+
+
+@dataclass(slots=True)
+class LiveEvent:
+    """Normalized realtime event emitted by any Live Omni adapter."""
+
+    kind: str  # text | audio | input_transcript | output_transcript | tool_call | interrupted | go_away | turn_complete
+    text: str = ""
+    audio_pcm: bytes = b""
+    tool_name: str = ""
+    tool_result: dict[str, Any] = field(default_factory=dict)
+    epoch: int = 0
+
+
+def _gemini_tool_declarations() -> list[dict[str, Any]]:
+    """Build Gemini 4 Live NON_BLOCKING function declarations matching our MCP tool contract."""
+    decls: list[dict[str, Any]] = []
+    for tool in MCP_TOOLS:
+        if tool["name"] not in ("get_screen_delta", "highlight", "act_batch", "clear_hud"):
+            continue
+        schema = tool["inputSchema"]
+        decls.append(
+            {
+                "name": tool["name"],
+                "description": tool["description"],
+                "behavior": "NON_BLOCKING",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": schema.get("properties", {}),
+                    "required": schema.get("required", []),
+                },
+            }
+        )
+    return decls
+
+
+def _openai_realtime_tools() -> list[dict[str, Any]]:
+    tools: list[dict[str, Any]] = []
+    for tool in MCP_TOOLS:
+        if tool["name"] not in ("get_screen_delta", "highlight", "act_batch", "clear_hud"):
+            continue
+        tools.append(
+            {
+                "type": "function",
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["inputSchema"],
+            }
+        )
+    return tools
+
+
+class GeminiLiveAdapter:
+    """Raw WebSocket adapter for Gemini 4 Live (`v1beta` BidiGenerateContent).
+
+    Supports both Chat-only (`TEXT` modality + `realtimeInput.text`) and Full-Voice (`AUDIO`
+    modality + 16kHz PCM input + 24kHz PCM output) alongside 1-2 FPS screen video frames,
+    Proactive Video, `thinkingLevel=MINIMAL`, and epoch-guarded `NON_BLOCKING` tool calls.
+    """
+
+    def __init__(
+        self,
+        config: LiveSessionConfig,
+        *,
+        epoch_clock: EpochClock,
+        tool_server: HyperDiveMcpServer | None = None,
+        playback: PcmPlaybackQueue | None = None,
+        on_event: Callable[[LiveEvent], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.clock = epoch_clock
+        self.tool_server = tool_server
+        self.playback = playback or PcmPlaybackQueue()
+        self._on_event = on_event
+
+    def build_ws_url(self) -> tuple[str, dict[str, str]]:
+        if self.config.ws_url:
+            return self.config.ws_url, {}
+        if not self.config.api_key:
+            raise RuntimeError(
+                "Missing API key for Gemini 4 Live: set GEMINI_API_KEY in environment or .env."
+            )
+        # Prefer header auth over query string when supported; include v1beta endpoint.
+        return GEMINI_LIVE_WS_BASE, {"x-goog-api-key": self.config.api_key}
+
+    def build_setup_message(self) -> dict[str, Any]:
+        modality = self.config.resolved_modality()
+        model_name = self.config.resolved_model()
+        if not model_name.startswith("models/"):
+            model_name = f"models/{model_name}"
+
+        gen_cfg: dict[str, Any] = {
+            "responseModalities": [modality],
+            "thinkingConfig": {"thinkingLevel": self.config.thinking_level},
+        }
+        if modality == "AUDIO":
+            gen_cfg["speechConfig"] = {
+                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self.config.voice_name}}
+            }
+
+        setup: dict[str, Any] = {
+            "model": model_name,
+            "generationConfig": gen_cfg,
+            "systemInstruction": {"parts": [{"text": self.config.system_instruction}]},
+            "tools": [{"functionDeclarations": _gemini_tool_declarations()}],
+            "contextWindowCompression": {"slidingWindow": {}},
+        }
+        if self.config.proactive_video:
+            setup["proactivity"] = {"proactiveVideo": True}
+        if self.config.input_mode == "voice":
+            setup["inputAudioTranscription"] = {}
+        if modality == "AUDIO":
+            setup["outputAudioTranscription"] = {}
+        return {"setup": setup}
+
+    async def send_chat(self, ws: Any, text: str) -> None:
+        await ws.send(json.dumps({"realtimeInput": {"text": text}}))
+
+    async def send_audio_pcm(self, ws: Any, pcm_16k_mono: bytes) -> None:
+        b64 = base64.b64encode(pcm_16k_mono).decode("ascii")
+        await ws.send(
+            json.dumps(
+                {"realtimeInput": {"audio": {"data": b64, "mimeType": "audio/pcm;rate=16000"}}}
+            )
+        )
+
+    async def send_audio_end(self, ws: Any) -> None:
+        await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+
+    async def send_video_frame(self, ws: Any, frame_bgra: np.ndarray) -> float:
+        jpeg_bytes, enc_ms = encode_frame_jpeg(frame_bgra)
+        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        await ws.send(
+            json.dumps({"realtimeInput": {"video": {"data": b64, "mimeType": "image/jpeg"}}})
+        )
+        return enc_ms
+
+    def _emit(self, evt: LiveEvent) -> LiveEvent:
+        if self._on_event is not None:
+            self._on_event(evt)
+        return evt
+
+    async def handle_server_message(self, ws: Any, msg: dict[str, Any]) -> list[LiveEvent]:
+        events: list[LiveEvent] = []
+
+        if "goAway" in msg:
+            ga = msg["goAway"] or {}
+            events.append(
+                self._emit(
+                    LiveEvent(
+                        kind="go_away",
+                        text=f"GoAway received (timeLeft={ga.get('timeLeft', 'unknown')})",
+                        epoch=self.clock.current,
+                    )
+                )
+            )
+
+        if "toolCallCancellation" in msg:
+            ids = (msg["toolCallCancellation"] or {}).get("ids") or []
+            evt_abort = self.clock.bump(
+                AbortReason.USER_VOICE, details=f"live toolCallCancellation ids={ids}"
+            )
+            self.playback.clear()
+            events.append(
+                self._emit(
+                    LiveEvent(
+                        kind="interrupted",
+                        text=f"Cancelled tool calls {ids}",
+                        epoch=evt_abort.epoch,
+                    )
+                )
+            )
+
+        sc = msg.get("serverContent") or {}
+        if sc:
+            if sc.get("interrupted") is True:
+                evt_abort = self.clock.bump(AbortReason.USER_VOICE, details="live server interrupted")
+                self.playback.clear()
+                events.append(
+                    self._emit(
+                        LiveEvent(kind="interrupted", text="Server interrupted", epoch=evt_abort.epoch)
+                    )
+                )
+
+            in_tx = (sc.get("inputTranscription") or {}).get("text")
+            if in_tx:
+                events.append(
+                    self._emit(LiveEvent(kind="input_transcript", text=str(in_tx), epoch=self.clock.current))
+                )
+
+            out_tx = (sc.get("outputTranscription") or {}).get("text")
+            if out_tx:
+                events.append(
+                    self._emit(LiveEvent(kind="output_transcript", text=str(out_tx), epoch=self.clock.current))
+                )
+
+            model_turn = sc.get("modelTurn") or {}
+            for part in model_turn.get("parts") or []:
+                if part.get("text"):
+                    events.append(
+                        self._emit(LiveEvent(kind="text", text=str(part["text"]), epoch=self.clock.current))
+                    )
+                inline = part.get("inlineData") or {}
+                if inline.get("data"):
+                    pcm = base64.b64decode(inline["data"])
+                    self.playback.enqueue(pcm)
+                    events.append(
+                        self._emit(LiveEvent(kind="audio", audio_pcm=pcm, epoch=self.clock.current))
+                    )
+
+            if sc.get("turnComplete") is True:
+                events.append(self._emit(LiveEvent(kind="turn_complete", epoch=self.clock.current)))
+
+        tc = msg.get("toolCall") or {}
+        fn_calls = tc.get("functionCalls") or []
+        if fn_calls:
+            responses: list[dict[str, Any]] = []
+            for call in fn_calls:
+                call_id = str(call.get("id", ""))
+                name = str(call.get("name", ""))
+                args = call.get("args") or {}
+                call_epoch = self.clock.current
+                if self.tool_server is not None:
+                    try:
+                        res = self.tool_server.call_tool(name, args)
+                    except Exception as exc:
+                        res = {"error": f"{type(exc).__name__}: {exc}"}
+                else:
+                    res = {"error": "No tool server attached"}
+                responses.append({"id": call_id, "name": name, "response": {"result": res}})
+                events.append(
+                    self._emit(
+                        LiveEvent(
+                            kind="tool_call",
+                            tool_name=name,
+                            tool_result=res,
+                            epoch=call_epoch,
+                        )
+                    )
+                )
+            await ws.send(json.dumps({"toolResponse": {"functionResponses": responses}}))
+
+        return events
+
+    async def run_chat_turn(
+        self,
+        prompt: str,
+        *,
+        frame_bgra: np.ndarray | None = None,
+        timeout_s: float = 20.0,
+    ) -> list[LiveEvent]:
+        """Connect, run setup + optional screen frame + chat prompt, collect events until turn_complete."""
+        url, headers = self.build_ws_url()
+        collected: list[LiveEvent] = []
+        async with websockets.connect(url, additional_headers=headers, open_timeout=10.0) as ws:
+            await ws.send(json.dumps(self.build_setup_message()))
+            setup_ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout_s))
+            if "setupComplete" not in setup_ack:
+                collected.extend(await self.handle_server_message(ws, setup_ack))
+
+            if frame_bgra is not None:
+                await self.send_video_frame(ws, frame_bgra)
+            await self.send_chat(ws, prompt)
+
+            deadline = time.perf_counter() + timeout_s
+            while time.perf_counter() < deadline:
+                remaining = max(0.1, deadline - time.perf_counter())
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                msg = json.loads(raw)
+                evts = await self.handle_server_message(ws, msg)
+                collected.extend(evts)
+                if any(e.kind in ("turn_complete", "go_away") for e in evts):
+                    break
+        return collected
+
+
+class OpenAiRealtimeOmniAdapter:
+    """WebSocket adapter for Qwen3.5-Omni / MiniCPM-o 4.5 (vllm-omni) & OpenAI Realtime endpoints."""
+
+    def __init__(
+        self,
+        config: LiveSessionConfig,
+        *,
+        epoch_clock: EpochClock,
+        tool_server: HyperDiveMcpServer | None = None,
+        playback: PcmPlaybackQueue | None = None,
+        on_event: Callable[[LiveEvent], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.clock = epoch_clock
+        self.tool_server = tool_server
+        self.playback = playback or PcmPlaybackQueue()
+        self._on_event = on_event
+
+    def build_ws_url(self) -> tuple[str, dict[str, str]]:
+        url = self.config.ws_url or "ws://127.0.0.1:8000/v1/realtime"
+        headers: dict[str, str] = {}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        return url, headers
+
+    def build_session_update(self) -> dict[str, Any]:
+        modality = self.config.resolved_modality()
+        modalities = ["text", "audio"] if modality == "AUDIO" else ["text"]
+        return {
+            "type": "session.update",
+            "session": {
+                "model": self.config.resolved_model(),
+                "modalities": modalities,
+                "instructions": self.config.system_instruction,
+                "tools": _openai_realtime_tools(),
+            },
+        }
+
+    async def send_chat(self, ws: Any, text: str) -> None:
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    },
+                }
+            )
+        )
+        await ws.send(json.dumps({"type": "response.create"}))
+
+    async def send_audio_pcm(self, ws: Any, pcm_16k_mono: bytes) -> None:
+        b64 = base64.b64encode(pcm_16k_mono).decode("ascii")
+        await ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": b64}))
+
+    async def send_video_frame(self, ws: Any, frame_bgra: np.ndarray) -> float:
+        jpeg_bytes, enc_ms = encode_frame_jpeg(frame_bgra)
+        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"}
+                        ],
+                    },
+                }
+            )
+        )
+        return enc_ms
+
+    def _emit(self, evt: LiveEvent) -> LiveEvent:
+        if self._on_event is not None:
+            self._on_event(evt)
+        return evt
+
+    async def handle_server_message(self, ws: Any, msg: dict[str, Any]) -> list[LiveEvent]:
+        events: list[LiveEvent] = []
+        mtype = str(msg.get("type", ""))
+
+        if mtype == "input_audio_buffer.speech_started":
+            abort = self.clock.bump(AbortReason.USER_VOICE, details="omni server speech_started")
+            self.playback.clear()
+            events.append(self._emit(LiveEvent(kind="interrupted", text="Speech started", epoch=abort.epoch)))
+
+        elif mtype in ("response.text.delta", "response.audio_transcript.delta"):
+            delta = str(msg.get("delta", ""))
+            if delta:
+                kind = "text" if mtype == "response.text.delta" else "output_transcript"
+                events.append(self._emit(LiveEvent(kind=kind, text=delta, epoch=self.clock.current)))
+
+        elif mtype == "response.audio.delta":
+            b64 = msg.get("delta")
+            if b64:
+                pcm = base64.b64decode(b64)
+                self.playback.enqueue(pcm)
+                events.append(self._emit(LiveEvent(kind="audio", audio_pcm=pcm, epoch=self.clock.current)))
+
+        elif mtype == "response.function_call_arguments.done":
+            name = str(msg.get("name", ""))
+            call_id = str(msg.get("call_id", ""))
+            try:
+                args = json.loads(str(msg.get("arguments", "{}")) or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            call_epoch = self.clock.current
+            if self.tool_server is not None:
+                try:
+                    res = self.tool_server.call_tool(name, args)
+                except Exception as exc:
+                    res = {"error": f"{type(exc).__name__}: {exc}"}
+            else:
+                res = {"error": "No tool server attached"}
+
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": json.dumps(res, ensure_ascii=False, separators=(",", ":")),
+                        },
+                    }
+                )
+            )
+            await ws.send(json.dumps({"type": "response.create"}))
+            events.append(
+                self._emit(LiveEvent(kind="tool_call", tool_name=name, tool_result=res, epoch=call_epoch))
+            )
+
+        elif mtype == "response.done":
+            events.append(self._emit(LiveEvent(kind="turn_complete", epoch=self.clock.current)))
+
+        return events
+
+    async def run_chat_turn(
+        self,
+        prompt: str,
+        *,
+        frame_bgra: np.ndarray | None = None,
+        timeout_s: float = 20.0,
+    ) -> list[LiveEvent]:
+        url, headers = self.build_ws_url()
+        collected: list[LiveEvent] = []
+        async with websockets.connect(url, additional_headers=headers, open_timeout=10.0) as ws:
+            await ws.send(json.dumps(self.build_session_update()))
+            if frame_bgra is not None:
+                await self.send_video_frame(ws, frame_bgra)
+            await self.send_chat(ws, prompt)
+
+            deadline = time.perf_counter() + timeout_s
+            while time.perf_counter() < deadline:
+                remaining = max(0.1, deadline - time.perf_counter())
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                msg = json.loads(raw)
+                evts = await self.handle_server_message(ws, msg)
+                collected.extend(evts)
+                if any(e.kind == "turn_complete" for e in evts):
+                    break
+        return collected

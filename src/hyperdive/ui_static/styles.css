@@ -490,6 +490,38 @@ code {
   margin-top: 14px;
 }
 
+.pip-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.pip-head {
+  margin-bottom: 6px;
+}
+
+.pip-controls {
+  display: flex;
+  gap: 6px;
+  margin: 10px 0 6px;
+}
+
+.pip-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.pip-preview {
+  width: 100%;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-canvas);
+}
+
 .mcp-tabs {
   display: flex;
   flex-wrap: wrap;

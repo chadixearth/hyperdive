@@ -20,6 +20,7 @@
     runForm: document.getElementById("run-form"),
     goalInput: document.getElementById("goal-input"),
     providerSelect: document.getElementById("provider-select"),
+    inputModeSelect: document.getElementById("input-mode-select"),
     tierSelect: document.getElementById("tier-select"),
     btnRun: document.getElementById("btn-run"),
     runError: document.getElementById("run-error"),
@@ -33,6 +34,12 @@
     metaCapMs: document.getElementById("meta-cap-ms"),
     btnSnapshot: document.getElementById("btn-snapshot"),
     btnClearHud: document.getElementById("btn-clear-hud"),
+    pipBadge: document.getElementById("pip-badge"),
+    pipAppInput: document.getElementById("pip-app-input"),
+    btnPipStart: document.getElementById("btn-pip-start"),
+    btnPipStop: document.getElementById("btn-pip-stop"),
+    pipMeta: document.getElementById("pip-meta"),
+    pipPreview: document.getElementById("pip-preview"),
     mcpTabs: Array.from(document.querySelectorAll("#mcp-client-tabs .subtab")),
     mcpHint: document.getElementById("mcp-hint"),
     mcpSnippet: document.getElementById("mcp-snippet"),
@@ -177,6 +184,23 @@
     els.metaUiaMs.textContent = `${Number(snap.uia_ms || 0).toFixed(1)} ms`;
     els.metaCapMs.textContent = `${Number(snap.capture_ms || 0).toFixed(1)} ms`;
 
+    if (state.input_mode && els.inputModeSelect.value !== state.input_mode) {
+      els.inputModeSelect.value = state.input_mode;
+    }
+
+    const pip = state.pip || {};
+    els.pipBadge.textContent = pip.active ? "ACTIVE" : "OFF";
+    els.pipBadge.className = pip.active ? "badge badge-green" : "badge badge-neutral";
+    els.pipMeta.textContent = pip.active
+      ? `${pip.desktop_path} · ${pip.window_count} window(s)`
+      : "Standby";
+    if (pip.active && pip.window_count > 0) {
+      els.pipPreview.hidden = false;
+      els.pipPreview.src = `/api/pip/preview.png?t=${Date.now()}`;
+    } else {
+      els.pipPreview.hidden = true;
+    }
+
     renderEvents(state.events);
     renderProviders(state.providers);
     renderMcpSnippet();
@@ -237,6 +261,26 @@
     await pollState();
   });
 
+  els.inputModeSelect.addEventListener("change", async () => {
+    await apiPost("/api/input-mode", { input_mode: els.inputModeSelect.value });
+    await pollState();
+  });
+
+  els.btnPipStart.addEventListener("click", async () => {
+    els.pipMeta.textContent = "Launching...";
+    try {
+      await apiPost("/api/pip/start", { app: els.pipAppInput.value || "notepad.exe" });
+      await pollState();
+    } catch (err) {
+      els.pipMeta.textContent = String(err.message || err);
+    }
+  });
+
+  els.btnPipStop.addEventListener("click", async () => {
+    await apiPost("/api/pip/stop", {});
+    await pollState();
+  });
+
   els.runForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const goal = els.goalInput.value.trim();
@@ -248,6 +292,7 @@
         goal,
         provider: els.providerSelect.value,
         tier: els.tierSelect.value,
+        input_mode: els.inputModeSelect.value,
       });
       await pollState();
     } catch (err) {
