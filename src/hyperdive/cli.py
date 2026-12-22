@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bench.add_argument("--backend", choices=["auto", "dxgi", "winrt", "gdi"], default="auto")
     p_bench.add_argument("--json", action="store_true")
 
-    p_hud = sub.add_parser("verify-hud", help="Prove 0% HUD self-capture leakage (WDA_EXCLUDEFROMCAPTURE)")
+    p_hud = sub.add_parser("verify-hud", help="Prove 0%% HUD self-capture leakage (WDA_EXCLUDEFROMCAPTURE)")
     p_hud.add_argument("--backend", choices=["auto", "dxgi", "winrt", "gdi"], default="auto")
     p_hud.add_argument("--json", action="store_true")
 
