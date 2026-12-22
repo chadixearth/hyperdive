@@ -13,263 +13,234 @@
     <header class="topbar">
       <div class="brand-group">
         <div class="brand-mark" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none">
             <rect x="2.25" y="2.25" width="15.5" height="15.5" rx="3" stroke="#111111" stroke-width="1.75"/>
             <path d="M6.5 13.5L13.5 6.5M13.5 6.5H8.5M13.5 6.5V11.5" stroke="#111111" stroke-width="1.75" stroke-linecap="square"/>
           </svg>
         </div>
-        <div>
-          <h1 class="wordmark">HyperDive</h1>
-          <p class="subtitle">Windows Desktop Co-Pilot</p>
-        </div>
+        <h1 class="wordmark">HyperDive</h1>
+        <span id="mode-badge" class="badge badge-green">TUTOR</span>
       </div>
-
-      <nav class="tabs" aria-label="Primary sections">
-        <button type="button" class="tab is-active" data-tab="workspace">Workspace</button>
-        <button type="button" class="tab" data-tab="connections">Subscriptions &amp; Keys</button>
-      </nav>
 
       <div class="header-controls">
-        <span id="mode-badge" class="badge badge-green">TUTOR · READ-ONLY</span>
-        <button type="button" id="btn-mode-toggle" class="btn-secondary">Switch to Control</button>
-        <button type="button" id="btn-stop" class="btn-danger">Stop</button>
+        <button type="button" id="btn-mode-toggle" class="btn-secondary btn-sm">Control</button>
+        <button type="button" id="btn-stop" class="btn-danger btn-sm">Stop</button>
       </div>
     </header>
+
+    <nav class="tabs dock-tabs" aria-label="Primary sections">
+      <button type="button" class="tab is-active" data-tab="workspace">Dock</button>
+      <button type="button" class="tab" data-tab="tools">Tools &amp; Guard</button>
+      <button type="button" class="tab" data-tab="connections">Keys &amp; MCP</button>
+    </nav>
 
     <main>
       <section id="panel-workspace" class="panel is-visible">
         <section class="card composer-card">
-          <div class="card-head">
-            <div>
-              <h2 class="section-title">Desktop Task</h2>
-              <p class="muted">Default startup highlights targets without moving your mouse. Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> to toggle Control, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Space</kbd> for Spotlight, or <kbd>Esc</kbd> <kbd>Esc</kbd> to abort.</p>
-            </div>
+          <div class="card-head compact-head">
+            <p class="muted">Auto-hides while acting so your screen stays clear. <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Space</kbd> Spotlight · <kbd>Esc</kbd> <kbd>Esc</kbd> stop.</p>
             <span id="run-status-badge" class="badge badge-neutral">IDLE</span>
           </div>
 
           <form id="run-form" class="composer-form">
             <label for="goal-input" class="sr-only">Task goal</label>
-            <input
-              id="goal-input"
-              type="text"
-              class="goal-input"
-              placeholder="Describe what you want done on screen (e.g., Open Notepad and draft meeting notes)"
-              autocomplete="off"
-              required
-            />
+            <div class="prompt-bar">
+              <input
+                id="goal-input"
+                type="text"
+                class="goal-input"
+                placeholder="Ask HyperDive to do anything on screen..."
+                autocomplete="off"
+                required
+              />
+              <button type="submit" id="btn-run" class="btn-primary">Run</button>
+            </div>
             <div class="composer-row">
-              <div class="field-inline">
-                <label for="provider-select">Provider</label>
-                <select id="provider-select" class="select-input">
-                  <option value="gemini_live">Gemini 4 Live (WS · ~400ms)</option>
-                  <option value="auto">Auto (configured)</option>
-                  <option value="gemini">Gemini Flash Lite (Vision)</option>
-                  <option value="deepseek">DeepSeek</option>
-                  <option value="groq">Groq (Ultra-Fast)</option>
-                  <option value="cerebras">Cerebras (Ultra-Fast)</option>
-                  <option value="openrouter">OpenRouter</option>
-                  <option value="anthropic">Anthropic Claude</option>
-                  <option value="openai">OpenAI</option>
-                  <option value="ollama">Ollama (Local)</option>
-                  <option value="qwen_omni">Qwen3.5-Omni (WS)</option>
-                </select>
-              </div>
-              <div class="field-inline">
-                <label for="input-mode-select">Input</label>
-                <select id="input-mode-select" class="select-input">
-                  <option value="chat">Text Chat (No Mic)</option>
-                  <option value="voice">Full-Duplex Voice</option>
-                </select>
-              </div>
-              <div class="field-inline">
-                <label for="tier-select">Brain</label>
-                <select id="tier-select" class="select-input">
-                  <option value="auto">Auto (Fast -> Slow)</option>
-                  <option value="fast">Fast Reflex</option>
-                  <option value="slow">Deep Planner</option>
-                </select>
-              </div>
-              <button type="submit" id="btn-run" class="btn-primary">Run Task</button>
+              <select id="provider-select" class="select-input select-sm" aria-label="Provider">
+                <option value="gemini_live">Gemini 4 Live (~400ms)</option>
+                <option value="auto">Auto (configured)</option>
+                <option value="gemini">Gemini Flash Lite</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="groq">Groq</option>
+                <option value="cerebras">Cerebras</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="anthropic">Claude</option>
+                <option value="openai">OpenAI</option>
+                <option value="ollama">Ollama (Local)</option>
+                <option value="qwen_omni">Qwen3.5-Omni</option>
+              </select>
+              <select id="input-mode-select" class="select-input select-sm" aria-label="Input mode">
+                <option value="chat">Chat</option>
+                <option value="voice">Voice</option>
+              </select>
+              <select id="tier-select" class="select-input select-sm" aria-label="Brain tier">
+                <option value="auto">Auto</option>
+                <option value="fast">Fast</option>
+                <option value="slow">Slow</option>
+              </select>
             </div>
             <p id="run-error" class="run-error" hidden></p>
           </form>
 
           <div class="examples-row">
-            <span class="examples-label">Try:</span>
-            <button type="button" class="chip" data-goal="Highlight the primary actions in the active window">Inspect active window</button>
-            <button type="button" class="chip" data-goal="Open Notepad and type a short daily checklist">Open Notepad checklist</button>
-            <button type="button" class="chip" data-goal="Find the search box in the current app and highlight it">Locate search box</button>
+            <button type="button" class="chip" data-goal="Draw a happy kid in Paint">Draw kid in Paint</button>
+            <button type="button" class="chip" data-goal="Open Notepad and draft a short checklist">Notepad checklist</button>
+            <button type="button" class="chip" data-goal="Open YouTube and search latest AI tech">YouTube AI tech</button>
           </div>
         </section>
 
-        <div class="bento-grid">
-          <section class="card activity-card">
-            <div class="card-head">
-              <h2 class="section-title">Live Activity</h2>
-              <span id="epoch-pill" class="mono-meta">EPOCH 1</span>
-            </div>
-            <div id="event-feed" class="event-feed" aria-live="polite"></div>
-          </section>
+        <section class="card activity-card">
+          <div class="card-head compact-head">
+            <h2 class="section-title">Live Activity</h2>
+            <span id="epoch-pill" class="mono-meta">EP 1</span>
+          </div>
+          <div id="event-feed" class="event-feed" aria-live="polite"></div>
+        </section>
+      </section>
 
-          <aside class="card telemetry-card">
-            <div class="card-head">
-              <h2 class="section-title">Local Perception</h2>
-              <span id="backend-badge" class="badge badge-blue">STANDBY</span>
-            </div>
+      <section id="panel-tools" class="panel">
+        <aside class="card telemetry-card">
+          <div class="card-head compact-head">
+            <h2 class="section-title">Local Perception</h2>
+            <span id="backend-badge" class="badge badge-blue">STANDBY</span>
+          </div>
 
-            <dl class="metrics-list">
-              <div class="metric-row">
-                <dt>Active Window</dt>
-                <dd id="meta-window" class="mono-val">—</dd>
-              </div>
-              <div class="metric-row">
-                <dt>UIA Elements</dt>
-                <dd id="meta-uia" class="mono-val">0</dd>
-              </div>
-              <div class="metric-row">
-                <dt>UIA Latency</dt>
-                <dd id="meta-uia-ms" class="mono-val">0.0 ms</dd>
-              </div>
-              <div class="metric-row">
-                <dt>Capture Latency</dt>
-                <dd id="meta-cap-ms" class="mono-val">0.0 ms</dd>
-              </div>
-              <div class="metric-row">
-                <dt>HUD Exclusion</dt>
-                <dd id="meta-hud" class="mono-val">WDA_EXCLUDEFROMCAPTURE</dd>
-              </div>
-              <div class="metric-row">
-                <dt>Confirm Gate</dt>
-                <dd class="mono-val">Active (Client-Side)</dd>
-              </div>
-              <div class="metric-row">
-                <dt>Learned Memory</dt>
-                <dd id="meta-memory" class="mono-val">0 skills · 0 anchors</dd>
-              </div>
-            </dl>
-
-            <div class="quick-actions">
-              <button type="button" id="btn-snapshot" class="btn-secondary full-width">Capture Screen Snapshot</button>
-              <button type="button" id="btn-clear-hud" class="btn-secondary full-width">Clear HUD Highlights</button>
-              <button type="button" id="btn-spotlight" class="btn-secondary full-width">Open Spotlight Bar (Ctrl+Shift+Space)</button>
-              <button type="button" id="btn-clear-memory" class="btn-secondary full-width">Clear Learned Memory</button>
+          <dl class="metrics-list">
+            <div class="metric-row">
+              <dt>Active Window</dt>
+              <dd id="meta-window" class="mono-val">—</dd>
             </div>
-
-            <div class="pip-section">
-              <div class="card-head pip-head">
-                <h3 class="section-title">Auto-Skip Ads &amp; Modals</h3>
-                <span id="reflex-badge" class="badge badge-neutral">OFF</span>
-              </div>
-              <p class="muted">Watches locally (&lt;5ms, 0 LLM calls) to skip video ads and dismiss benign popups.</p>
-              <div class="pip-controls">
-                <button type="button" id="btn-reflex-toggle" class="btn-secondary full-width">Enable Auto-Skip Guard</button>
-              </div>
-              <p id="reflex-meta" class="mono-meta"></p>
+            <div class="metric-row">
+              <dt>UIA / Capture</dt>
+              <dd class="mono-val"><span id="meta-uia">0</span> · <span id="meta-uia-ms">0.0 ms</span> · <span id="meta-cap-ms">0.0 ms</span></dd>
             </div>
-
-            <div class="pip-section">
-              <div class="card-head pip-head">
-                <h3 class="section-title">Show-Me-Once Macro</h3>
-                <span id="rec-badge" class="badge badge-neutral">READY</span>
-              </div>
-              <p class="muted">Demonstrate a workflow once to replay it in ~15ms with 0 LLM calls.</p>
-              <div class="pip-controls">
-                <label for="rec-goal-input" class="sr-only">Skill name</label>
-                <input id="rec-goal-input" type="text" class="text-input pip-input" placeholder="Skill name (e.g., Daily report)" />
-                <button type="button" id="btn-rec-toggle" class="btn-secondary">Record</button>
-              </div>
-              <p id="rec-meta" class="mono-meta"></p>
+            <div class="metric-row">
+              <dt>HUD &amp; Gate</dt>
+              <dd id="meta-hud" class="mono-val">WDA_EXCLUDE · Confirm Gate</dd>
             </div>
-
-            <div class="pip-section">
-              <div class="card-head pip-head">
-                <h3 class="section-title">PiP Background Desktop</h3>
-                <span id="pip-badge" class="badge badge-neutral">OFF</span>
-              </div>
-              <p class="muted">Runs apps in an isolated Windows desktop without hijacking your cursor.</p>
-              <div class="pip-controls">
-                <label for="pip-app-input" class="sr-only">App command</label>
-                <input id="pip-app-input" type="text" class="text-input pip-input" value="notepad.exe" />
-                <button type="button" id="btn-pip-start" class="btn-secondary">Launch</button>
-                <button type="button" id="btn-pip-stop" class="btn-danger">Close</button>
-              </div>
-              <p id="pip-meta" class="mono-meta"></p>
-              <img id="pip-preview" class="pip-preview" alt="Isolated PiP desktop preview" hidden />
+            <div class="metric-row">
+              <dt>Learned Memory</dt>
+              <dd id="meta-memory" class="mono-val">0 skills · 0 anchors</dd>
             </div>
-          </aside>
-        </div>
+          </dl>
+
+          <div class="quick-actions-grid">
+            <button type="button" id="btn-snapshot" class="btn-secondary btn-sm">Snapshot</button>
+            <button type="button" id="btn-clear-hud" class="btn-secondary btn-sm">Clear HUD</button>
+            <button type="button" id="btn-spotlight" class="btn-secondary btn-sm">Spotlight</button>
+            <button type="button" id="btn-clear-memory" class="btn-secondary btn-sm">Clear Memory</button>
+          </div>
+
+          <div class="pip-section">
+            <div class="card-head pip-head">
+              <h3 class="section-title">Auto-Skip Ads &amp; Modals</h3>
+              <span id="reflex-badge" class="badge badge-neutral">OFF</span>
+            </div>
+            <p class="muted">Skips YouTube ads &amp; dismisses popups locally (&lt;5ms, 0 LLM calls).</p>
+            <div class="pip-controls">
+              <button type="button" id="btn-reflex-toggle" class="btn-secondary full-width btn-sm">Enable Auto-Skip Guard</button>
+            </div>
+            <p id="reflex-meta" class="mono-meta"></p>
+          </div>
+
+          <div class="pip-section">
+            <div class="card-head pip-head">
+              <h3 class="section-title">Show-Me-Once Macro</h3>
+              <span id="rec-badge" class="badge badge-neutral">READY</span>
+            </div>
+            <div class="pip-controls">
+              <label for="rec-goal-input" class="sr-only">Skill name</label>
+              <input id="rec-goal-input" type="text" class="text-input pip-input" placeholder="Skill name (replay in ~15ms)" />
+              <button type="button" id="btn-rec-toggle" class="btn-secondary btn-sm">Record</button>
+            </div>
+            <p id="rec-meta" class="mono-meta"></p>
+          </div>
+
+          <div class="pip-section">
+            <div class="card-head pip-head">
+              <h3 class="section-title">PiP Background Desktop</h3>
+              <span id="pip-badge" class="badge badge-neutral">OFF</span>
+            </div>
+            <div class="pip-controls">
+              <label for="pip-app-input" class="sr-only">App command</label>
+              <input id="pip-app-input" type="text" class="text-input pip-input" value="notepad.exe" />
+              <button type="button" id="btn-pip-start" class="btn-secondary btn-sm">Launch</button>
+              <button type="button" id="btn-pip-stop" class="btn-danger btn-sm">Close</button>
+            </div>
+            <p id="pip-meta" class="mono-meta"></p>
+            <img id="pip-preview" class="pip-preview" alt="Isolated PiP desktop preview" hidden />
+          </div>
+        </aside>
       </section>
 
       <section id="panel-connections" class="panel">
-        <div class="bento-grid connections-grid">
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 class="section-title">Use Existing Subscriptions (MCP)</h2>
-                <p class="muted">Compliant connector: your official logged-in client drives HyperDive over local stdio. No login scraping or token proxying.</p>
-              </div>
-              <span class="badge badge-green">TOS-CLEAN</span>
+        <section class="card stack-gap">
+          <div class="card-head compact-head">
+            <div>
+              <h2 class="section-title">Direct API Keys &amp; Local Ollama</h2>
+              <p class="muted">Stored only in git-ignored local <code>.env</code>.</p>
             </div>
+          </div>
 
-            <div class="mcp-tabs" id="mcp-client-tabs">
-              <button type="button" class="subtab is-active" data-client="antigravity">Antigravity</button>
-              <button type="button" class="subtab" data-client="claude_code">Claude Code</button>
-              <button type="button" class="subtab" data-client="codex">Codex CLI</button>
-              <button type="button" class="subtab" data-client="gemini_cli">Gemini CLI</button>
+          <div id="provider-table" class="provider-list"></div>
+
+          <form id="key-form" class="key-form">
+            <div class="field-stack">
+              <label for="key-name-select">Configuration Key</label>
+              <select id="key-name-select" class="select-input">
+                <option value="GEMINI_API_KEY">GEMINI_API_KEY</option>
+                <option value="CEREBRAS_API_KEY">CEREBRAS_API_KEY</option>
+                <option value="GROQ_API_KEY">GROQ_API_KEY</option>
+                <option value="DEEPSEEK_API_KEY">DEEPSEEK_API_KEY</option>
+                <option value="OPENROUTER_API_KEY">OPENROUTER_API_KEY</option>
+                <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
+                <option value="OPENAI_API_KEY">OPENAI_API_KEY</option>
+                <option value="OLLAMA_BASE_URL">OLLAMA_BASE_URL</option>
+                <option value="OLLAMA_MODEL">OLLAMA_MODEL</option>
+              </select>
             </div>
-
-            <p id="mcp-hint" class="muted small-gap"></p>
-            <pre id="mcp-snippet" class="code-block"></pre>
-
+            <div class="field-stack">
+              <label for="key-value-input">Value (leave blank to clear)</label>
+              <input
+                id="key-value-input"
+                type="password"
+                class="text-input"
+                placeholder="Paste API key or local endpoint"
+                autocomplete="off"
+              />
+            </div>
             <div class="inline-actions">
-              <button type="button" id="btn-copy-mcp" class="btn-primary">Copy Config</button>
-              <button type="button" id="btn-test-mcp" class="btn-secondary">Test MCP Handshake</button>
-              <span id="mcp-test-status" class="mono-meta"></span>
+              <button type="submit" class="btn-primary btn-sm">Save to .env</button>
+              <span id="key-save-status" class="mono-meta"></span>
             </div>
-          </section>
+          </form>
+        </section>
 
-          <section class="card">
-            <div class="card-head">
-              <div>
-                <h2 class="section-title">Direct API Keys &amp; Local Ollama</h2>
-                <p class="muted">Saved only to your git-ignored local <code>.env</code> file. Key values are never sent back to the UI.</p>
-              </div>
+        <section class="card">
+          <div class="card-head compact-head">
+            <div>
+              <h2 class="section-title">Use Existing Subscriptions (MCP)</h2>
+              <p class="muted">ToS-clean stdio MCP for Antigravity, Claude Code, Codex, Gemini CLI.</p>
             </div>
+            <span class="badge badge-green">TOS-CLEAN</span>
+          </div>
 
-            <div id="provider-table" class="provider-list"></div>
+          <div class="mcp-tabs" id="mcp-client-tabs">
+            <button type="button" class="subtab is-active" data-client="antigravity">Antigravity</button>
+            <button type="button" class="subtab" data-client="claude_code">Claude Code</button>
+            <button type="button" class="subtab" data-client="codex">Codex</button>
+            <button type="button" class="subtab" data-client="gemini_cli">Gemini CLI</button>
+          </div>
 
-            <form id="key-form" class="key-form">
-              <div class="field-stack">
-                <label for="key-name-select">Configuration Key</label>
-                <select id="key-name-select" class="select-input">
-                  <option value="DEEPSEEK_API_KEY">DEEPSEEK_API_KEY</option>
-                  <option value="GEMINI_API_KEY">GEMINI_API_KEY</option>
-                  <option value="GROQ_API_KEY">GROQ_API_KEY</option>
-                  <option value="CEREBRAS_API_KEY">CEREBRAS_API_KEY</option>
-                  <option value="OPENROUTER_API_KEY">OPENROUTER_API_KEY</option>
-                  <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
-                  <option value="OPENAI_API_KEY">OPENAI_API_KEY</option>
-                  <option value="OLLAMA_BASE_URL">OLLAMA_BASE_URL</option>
-                  <option value="OLLAMA_MODEL">OLLAMA_MODEL</option>
-                </select>
-              </div>
-              <div class="field-stack">
-                <label for="key-value-input">Value (leave blank to clear)</label>
-                <input
-                  id="key-value-input"
-                  type="password"
-                  class="text-input"
-                  placeholder="Paste API key or local endpoint"
-                  autocomplete="off"
-                />
-              </div>
-              <div class="inline-actions">
-                <button type="submit" class="btn-primary">Save to .env</button>
-                <span id="key-save-status" class="mono-meta"></span>
-              </div>
-            </form>
-          </section>
-        </div>
+          <p id="mcp-hint" class="muted small-gap"></p>
+          <pre id="mcp-snippet" class="code-block"></pre>
+
+          <div class="inline-actions">
+            <button type="button" id="btn-copy-mcp" class="btn-primary btn-sm">Copy</button>
+            <button type="button" id="btn-test-mcp" class="btn-secondary btn-sm">Test MCP</button>
+            <span id="mcp-test-status" class="mono-meta"></span>
+          </div>
+        </section>
       </section>
     </main>
   </div>

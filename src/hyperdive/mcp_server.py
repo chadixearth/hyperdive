@@ -402,6 +402,19 @@ class HyperDiveMcpServer:
             live_win = self._get_active_window()
             active_win = live_win if live_win.exe else (self._last_active_window or live_win)
             self._last_active_window = active_win
+
+            # Self-healing node_map refresh: if any step references an element `id` not yet cached
+            # (or from an earlier window), capture a fresh ScreenDelta automatically before failing!
+            referenced_ids = [s.id for s in batch.actions if s.id is not None]
+            if referenced_ids and any(rid not in self._node_map for rid in referenced_ids):
+                try:
+                    fresh_step = self.perception.step(force_full=True, update_hud=False)
+                    self._refresh_node_map(fresh_step.delta)
+                    if fresh_step.delta.active_window.exe:
+                        active_win = fresh_step.delta.active_window
+                except Exception:
+                    pass
+
             start_hwnd = active_win.hwnd
             pre_ver = (
                 self.perception.uia._events.version_for(start_hwnd)

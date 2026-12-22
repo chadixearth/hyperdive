@@ -318,14 +318,34 @@ class SpeculativeExecutor:
                     self._killswitch.arm()
                     armed_here = True
 
-                # 3. Execute primitive.
-                detail = self._execute_step(
-                    step,
-                    target_node=target_node,
-                    batch=batch,
-                    wait_for_change_fn=wait_for_change_fn,
-                    skip_highlight_sleep=skip_highlight_sleep,
-                )
+                # 3. Execute primitive (catch missing-target / malformed-step errors cleanly without crashing).
+                try:
+                    detail = self._execute_step(
+                        step,
+                        target_node=target_node,
+                        batch=batch,
+                        wait_for_change_fn=wait_for_change_fn,
+                        skip_highlight_sleep=skip_highlight_sleep,
+                    )
+                except ValueError as exc:
+                    outcomes.append(
+                        StepOutcome(
+                            index=idx,
+                            op=step.op,
+                            status="error",
+                            elapsed_ms=(time.perf_counter() - t_step) * 1000.0,
+                            detail=str(exc),
+                        )
+                    )
+                    return BatchExecutionResult(
+                        epoch=batch.epoch,
+                        completed=False,
+                        precondition_ok=True,
+                        precondition_ms=pre_ms,
+                        total_ms=(time.perf_counter() - t_batch) * 1000.0,
+                        halted_reason=f"step_error:{exc}",
+                        outcomes=outcomes,
+                    )
                 if step.op == ActionOp.OPEN_APP:
                     expected_exe = ""  # Focus intentionally moves to the launched app.
 

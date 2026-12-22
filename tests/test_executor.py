@@ -229,3 +229,26 @@ def test_drag_path_executes_in_control_mode_and_is_highlighted_in_tutor_mode() -
     r_ctrl = ex.execute_batch(batch, node_map={}, active_window=paint_win, control_mode=ControlMode.CONTROL)
     assert r_ctrl.completed is True
     assert driver.events == [("drag", ((400, 300), (500, 400), (600, 300)), "left")]
+
+    # Geometric shape shorthand (circle + smile) generates smooth multi-point strokes automatically!
+    shape_batch = ActionBatch.from_dict(
+        {
+            "epoch": 1,
+            "mode": "act",
+            "speech": "Draw face.",
+            "actions": [
+                {"op": "drag", "shape": "circle", "x": 700, "y": 420, "radius": 45},
+                {"op": "drag", "shape": "smile", "x": 700, "y": 430, "radius": 20},
+            ],
+        }
+    )
+    assert len(shape_batch.actions[0].points) == 25
+    assert len(shape_batch.actions[1].points) == 13
+    r_shape = ex.execute_batch(shape_batch, node_map={}, active_window=paint_win, control_mode=ControlMode.CONTROL)
+    assert r_shape.completed is True
+
+    # Missing target node returns structured halted_reason instead of crashing with uncaught ValueError.
+    bad_click = ActionBatch.from_dict({"epoch": 1, "actions": [{"op": "click", "id": 999}]})
+    r_bad = ex.execute_batch(bad_click, node_map={}, active_window=paint_win, control_mode=ControlMode.CONTROL)
+    assert r_bad.completed is False
+    assert r_bad.halted_reason.startswith("step_error:")

@@ -20,8 +20,9 @@ import numpy as np
 from PIL import Image
 import websockets
 
+from hyperdive.capture import encode_visual_crop
 from hyperdive.mcp_server import HyperDiveMcpServer, MCP_TOOLS
-from hyperdive.protocol import AbortReason, EpochClock
+from hyperdive.protocol import AbortReason, EpochClock, Rect
 from hyperdive.voice import PcmPlaybackQueue
 
 GEMINI_LIVE_WS_BASE = (
@@ -30,25 +31,29 @@ GEMINI_LIVE_WS_BASE = (
 )
 
 LIVE_SYSTEM_INSTRUCTION = (
-    "You are HyperDive, a fast realtime Windows desktop agent actively controlling the user's PC. "
-    "NEVER stop after only calling `get_screen_delta` — you MUST actually perform the requested task "
-    "using `act_batch` until the goal is complete!\n"
-    "Workflow:\n"
-    "1. Use `act_batch` with `{\"op\":\"open_app\",\"app\":\"mspaint.exe\"}` (or URL / app name) + "
-    "`{\"op\":\"wait_ui_change\",\"timeout_ms\":1500}` to open apps immediately.\n"
-    "2. After opening or changing an app, call `get_screen_delta` (with `force_full: true`) to see the "
-    "live window rect `[x, y, w, h]` and UI element IDs.\n"
-    "3. Supported `act_batch` action ops:\n"
+    "You are HyperDive, a fast realtime Windows desktop agent actively controlling the user's PC.\n"
+    "CRITICAL RULES:\n"
+    "1. NEVER claim you completed a task if `act_batch` returned `completed: false` or `error` — "
+    "read the error, call `get_screen_delta(force_full=true)` or `inspect_screen`, and retry cleanly.\n"
+    "2. The live video frames have cyan physical-pixel coordinate grid lines (0..1920 x 0..1080) stamped on them. "
+    "Use those exact physical coordinates when clicking or dragging on canvases/games.\n"
+    "3. NEVER stop after only `get_screen_delta` — execute the task via `act_batch` until actually complete!\n"
+    "4. Supported `act_batch` action ops:\n"
     "   - `open_app`: {\"op\":\"open_app\",\"app\":\"mspaint.exe\"}\n"
-    "   - `click` / `double_click` / `right_click`: {\"op\":\"click\",\"id\":14} or {\"op\":\"click\",\"x\":500,\"y\":400}\n"
-    "   - `drag` (draw strokes / drag-and-drop): {\"op\":\"drag\",\"points\":[[x1,y1],[x2,y2],[x3,y3]]}\n"
+    "   - `click` / `double_click` / `right_click`: pass `id` (ONLY an id returned by `get_screen_delta`) OR physical `x` and `y`!\n"
+    "   - `drag` (draw smooth strokes/shapes):\n"
+    "     * polyline: {\"op\":\"drag\",\"points\":[[x1,y1],[x2,y2],[x3,y3]]}\n"
+    "     * circle (e.g. head/eyes): {\"op\":\"drag\",\"shape\":\"circle\",\"x\":700,\"y\":420,\"radius\":45}\n"
+    "     * smile arc: {\"op\":\"drag\",\"shape\":\"arc\",\"x\":700,\"y\":430,\"radius\":20}\n"
+    "     * rectangle: {\"op\":\"drag\",\"shape\":\"rect\",\"x\":700,\"y\":530,\"w\":70,\"h\":90}\n"
     "   - `type`: {\"op\":\"type\",\"text\":\"hello\"}\n"
     "   - `hotkey`: {\"op\":\"hotkey\",\"keys\":[\"ctrl\",\"n\"]}\n"
-    "   - `wait_ui_change`: {\"op\":\"wait_ui_change\",\"timeout_ms\":1000}\n"
-    "4. To draw in Paint (`mspaint.exe`), open `mspaint.exe`, inspect its `active_window.rect`, and call "
-    "`act_batch` with multiple `drag` strokes inside the white canvas area (offset well inside the window rect, "
-    "e.g. y >= rect.y + 220 so you draw on the canvas, NOT the toolbar!).\n"
-    "5. Keep spoken/text replies brief (<=15 words) AFTER the actions are actually executed."
+    "   - `wait_ui_change`: {\"op\":\"wait_ui_change\",\"timeout_ms\":1500}\n"
+    "5. To draw in Paint (`mspaint.exe`): open `mspaint.exe` + `wait_ui_change(1500)` + `return_delta: true`. "
+    "Paint's ribbon/toolbar occupies the top ~210 px of `active_window.rect`, so ALWAYS draw inside the white "
+    "canvas area (`y >= rect.y + 230`, centered around `x = rect.x + rect.w/2`)! Use `shape: 'circle'` for the "
+    "head, `shape: 'arc'` for the smile, small `circle`s for eyes, and `points` for hair, body, arms, and legs.\n"
+    "6. Keep spoken/text replies brief (<=15 words) AFTER verifying all actions succeeded."
 )
 
 
@@ -122,7 +127,16 @@ class LiveEvent:
 
 
 LIVE_TOOL_NAMES: frozenset[str] = frozenset(
-    {"get_screen_delta", "highlight", "act_batch", "clear_hud", "recall_memory", "replay_memory", "watch_reflex"}
+    {
+        "get_screen_delta",
+        "inspect_screen",
+        "highlight",
+        "act_batch",
+        "clear_hud",
+        "recall_memory",
+        "replay_memory",
+        "watch_reflex",
+    }
 )
 
 
@@ -169,9 +183,16 @@ def _gemini_tool_declarations() -> list[dict[str, Any]]:
             "y": {"type": "INTEGER", "description": "Physical Y coordinate (when no id)."},
             "points": {
                 "type": "ARRAY",
-                "description": "List of [x, y] pixel points for op='drag' (e.g. drawing strokes in Paint).",
+                "description": "List of [x, y] physical pixel points for op='drag' polyline strokes.",
                 "items": {"type": "ARRAY", "items": {"type": "INTEGER"}},
             },
+            "shape": {
+                "type": "STRING",
+                "description": "Optional geometric shorthand for op='drag': circle | arc | smile | rect (uses x, y, radius or w, h).",
+            },
+            "radius": {"type": "INTEGER", "description": "Radius in pixels for shape='circle' or 'arc'."},
+            "w": {"type": "INTEGER", "description": "Width in pixels for shape='rect'."},
+            "h": {"type": "INTEGER", "description": "Height in pixels for shape='rect'."},
             "button": {"type": "STRING", "description": "left | right | middle"},
             "text": {"type": "STRING", "description": "Text to type or copy."},
             "keys": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Hotkey combo, e.g. ['ctrl','s']."},
@@ -312,9 +333,22 @@ class GeminiLiveAdapter:
     async def send_audio_end(self, ws: Any) -> None:
         await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
 
-    async def send_video_frame(self, ws: Any, frame_bgra: np.ndarray) -> float:
-        jpeg_bytes, enc_ms = encode_frame_jpeg(frame_bgra)
-        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    async def send_video_frame(self, ws: Any, frame_bgra: np.ndarray, *, grid: bool = True) -> float:
+        t0 = time.perf_counter()
+        if grid:
+            h, w = frame_bgra.shape[:2]
+            b64, _iw, _ih = encode_visual_crop(
+                frame_bgra,
+                Rect(0, 0, w, h),
+                grid=True,
+                grid_step=200,
+                max_width=1280,
+                quality=70,
+            )
+            enc_ms = (time.perf_counter() - t0) * 1000.0
+        else:
+            jpeg_bytes, enc_ms = encode_frame_jpeg(frame_bgra)
+            b64 = base64.b64encode(jpeg_bytes).decode("ascii")
         await ws.send(
             json.dumps({"realtimeInput": {"video": {"data": b64, "mimeType": "image/jpeg"}}})
         )
@@ -409,6 +443,19 @@ class GeminiLiveAdapter:
                 if self.tool_server is not None:
                     try:
                         res = self.tool_server.call_tool(name, args)
+                        # If inspect_screen returned an image payload, push the crisp gridded JPEG
+                        # over realtimeInput.video and pass lightweight JSON metadata in toolResponse.
+                        if name == "inspect_screen" and isinstance(res, dict) and "_mcp_content" in res:
+                            blocks = res["_mcp_content"]
+                            meta_text = blocks[0].get("text", "{}") if blocks else "{}"
+                            img_b64 = blocks[1].get("data", "") if len(blocks) > 1 else ""
+                            if img_b64:
+                                await ws.send(
+                                    json.dumps(
+                                        {"realtimeInput": {"video": {"data": img_b64, "mimeType": "image/jpeg"}}}
+                                    )
+                                )
+                            res = json.loads(meta_text)
                     except Exception as exc:
                         res = {"error": f"{type(exc).__name__}: {exc}"}
                 else:

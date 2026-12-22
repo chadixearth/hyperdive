@@ -12,6 +12,7 @@
   const els = {
     tabs: Array.from(document.querySelectorAll(".tab")),
     panelWorkspace: document.getElementById("panel-workspace"),
+    panelTools: document.getElementById("panel-tools"),
     panelConnections: document.getElementById("panel-connections"),
     modeBadge: document.getElementById("mode-badge"),
     btnModeToggle: document.getElementById("btn-mode-toggle"),
@@ -106,7 +107,7 @@
     const list = (events || []).slice().reverse();
     for (const ev of list) {
       const item = document.createElement("article");
-      item.className = "event-item";
+      item.className = ev.kind === "error" ? "event-item is-error" : "event-item";
 
       const top = document.createElement("div");
       top.className = "event-top";
@@ -176,9 +177,9 @@
     latestState = state;
     const isControl = state.control_mode === "control";
 
-    els.modeBadge.textContent = isControl ? "CONTROL · ACTIVE" : "TUTOR · READ-ONLY";
+    els.modeBadge.textContent = isControl ? "CONTROL" : "TUTOR";
     els.modeBadge.className = isControl ? "badge badge-yellow" : "badge badge-green";
-    els.btnModeToggle.textContent = isControl ? "Switch to Tutor" : "Switch to Control";
+    els.btnModeToggle.textContent = isControl ? "Tutor" : "Control";
 
     els.runStatusBadge.textContent = state.running ? "RUNNING" : "IDLE";
     els.runStatusBadge.className = state.running ? "badge badge-blue" : "badge badge-neutral";
@@ -256,6 +257,7 @@
       const target = btn.dataset.tab;
       for (const t of els.tabs) t.classList.toggle("is-active", t === btn);
       els.panelWorkspace.classList.toggle("is-visible", target === "workspace");
+      if (els.panelTools) els.panelTools.classList.toggle("is-visible", target === "tools");
       els.panelConnections.classList.toggle("is-visible", target === "connections");
     });
   }

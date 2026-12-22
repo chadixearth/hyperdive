@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,7 +26,7 @@ from hyperdive import __version__
 from hyperdive.agent import AgentLoop
 from hyperdive.brain import BrainRouter
 from hyperdive.config import load_env_map, provider_statuses, resolve_provider
-from hyperdive.dpi import get_foreground_window_info
+from hyperdive.dpi import get_foreground_window_info, get_primary_screen_size
 from hyperdive.engine import PerceptionEngine
 from hyperdive.executor import SpeculativeExecutor
 from hyperdive.live_omni import (
@@ -43,6 +45,67 @@ from hyperdive.spotlight import SpotlightBar
 from hyperdive.voice import FullDuplexVoiceController
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
+
+_ui_u32 = ctypes.WinDLL("user32", use_last_error=True)
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_ui_u32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+_ui_u32.EnumWindows.restype = wintypes.BOOL
+_ui_u32.IsWindowVisible.argtypes = [wintypes.HWND]
+_ui_u32.IsWindowVisible.restype = wintypes.BOOL
+_ui_u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_ui_u32.GetWindowTextW.restype = ctypes.c_int
+_ui_u32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+_ui_u32.GetWindowTextLengthW.restype = ctypes.c_int
+_ui_u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_ui_u32.ShowWindow.restype = wintypes.BOOL
+_ui_u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+_ui_u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+
+_SW_MINIMIZE = 6
+_SW_RESTORE = 9
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+
+def _find_companion_hwnds() -> list[int]:
+    """Locate visible HyperDive Companion browser/app windows so they never block target apps."""
+    found: list[int] = []
+
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        if not _ui_u32.IsWindowVisible(hwnd):
+            return True
+        ln = int(_ui_u32.GetWindowTextLengthW(hwnd))
+        if ln <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(ln + 2)
+        _ui_u32.GetWindowTextW(hwnd, buf, ln + 1)
+        if "hyperdive companion" in buf.value.lower():
+            found.append(int(hwnd))
+        return True
+
+    _ui_u32.EnumWindows(_WNDENUMPROC(_cb), 0)
+    return found
+
+
+def _minimize_companion_windows() -> list[int]:
+    """Exclude from capture and minimize HyperDive Companion so 100% of the screen is unobstructed."""
+    hwnds = _find_companion_hwnds()
+    for hwnd in hwnds:
+        try:
+            _ui_u32.SetWindowDisplayAffinity(hwnd, _WDA_EXCLUDEFROMCAPTURE)
+            _ui_u32.ShowWindow(hwnd, _SW_MINIMIZE)
+        except Exception:
+            pass
+    if hwnds:
+        time.sleep(0.14)  # Let Windows hand foreground focus cleanly to the app underneath.
+    return hwnds
+
+
+def _restore_companion_windows(hwnds: list[int]) -> None:
+    for hwnd in hwnds:
+        try:
+            _ui_u32.ShowWindow(hwnd, _SW_RESTORE)
+        except Exception:
+            pass
 
 ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -634,6 +697,7 @@ class HyperDiveUiController:
         )
 
         def _worker() -> None:
+            hidden_hwnds = _minimize_companion_windows()
             perc = self._ensure_perception()
             brain = BrainRouter(resolved, epoch_clock=perc.clock)
             agent = AgentLoop(
@@ -674,6 +738,7 @@ class HyperDiveUiController:
                 self._push_event("error", f"Run error: {type(exc).__name__}: {exc}")
             finally:
                 agent.close()
+                _restore_companion_windows(hidden_hwnds)
                 with self._lock:
                     self._running = False
                     self._active_goal = ""
@@ -720,6 +785,7 @@ class HyperDiveUiController:
         )
 
         def _live_worker() -> None:
+            hidden_hwnds = _minimize_companion_windows()
             perc = self._ensure_perception()
             try:
                 if self._live_session is None or not self._live_session.connected or self._live_provider_key != session_key:
@@ -741,12 +807,15 @@ class HyperDiveUiController:
                     self._live_session.start(timeout_s=10.0)
                     self._live_provider_key = session_key
 
-                frame = perc.capturer.grab(force_fresh=False).bgra
+                frame = perc.capturer.grab(force_fresh=True).bgra
                 events = self._live_session.send_prompt(goal, frame_bgra=frame, timeout_s=35.0)
                 text_out = "".join(e.text for e in events if e.kind in ("text", "output_transcript"))
+                had_tool_error = False
                 for ev in events:
                     if ev.kind == "tool_call":
                         res = ev.tool_result or {}
+                        if res.get("error") or (ev.tool_name == "act_batch" and res.get("completed") is False):
+                            had_tool_error = True
                         if ev.tool_name == "get_screen_delta" and isinstance(res.get("delta"), dict):
                             delta = res["delta"]
                             tm = res.get("timings_ms") or {}
@@ -760,13 +829,21 @@ class HyperDiveUiController:
                                 }
                         summary = (
                             f"Live tool {ev.tool_name}: "
-                            f"{', '.join(o.get('detail', o.get('op', '')) for o in (res.get('outcomes') or [])[:4]) or json.dumps(res)[:100]}"
+                            f"{', '.join(o.get('detail', o.get('op', '')) for o in (res.get('outcomes') or [])[:5]) or res.get('halted_reason') or res.get('error') or json.dumps(res)[:100]}"
                         )
-                        self._push_event("turn", summary, meta={"steps": json.dumps(res)[:140]})
-                self._push_event("run_end", text_out.strip() or "Live turn complete.")
+                        self._push_event(
+                            "error" if (res.get("error") or res.get("completed") is False) else "turn",
+                            summary,
+                            meta={"steps": json.dumps(res)[:140]},
+                        )
+                end_msg = text_out.strip() or "Live turn complete."
+                if had_tool_error:
+                    end_msg = f"[Check tool error above] {end_msg}"
+                self._push_event("run_end", end_msg)
             except Exception as exc:
                 self._push_event("error", f"Live Omni error: {type(exc).__name__}: {exc}")
             finally:
+                _restore_companion_windows(hidden_hwnds)
                 with self._lock:
                     self._running = False
                     self._active_goal = ""
@@ -867,6 +944,14 @@ class HyperDiveUiServer:
                 *,
                 no_store: bool = False,
             ) -> None:
+                if int(status) >= 400 and getattr(self, "command", "") == "POST" and not getattr(self, "_body_drained", False):
+                    try:
+                        rem = int(self.headers.get("Content-Length") or "0")
+                        if 0 < rem <= 65_536:
+                            self.rfile.read(rem)
+                    except Exception:
+                        pass
+                    self._body_drained = True
                 self.send_response(int(status))
                 self._write_security_headers(no_store=no_store)
                 self.send_header("Content-Type", content_type)
@@ -883,6 +968,7 @@ class HyperDiveUiServer:
 
             def _read_json_body(self) -> dict[str, Any]:
                 length = int(self.headers.get("Content-Length") or "0")
+                self._body_drained = True
                 if length <= 0 or length > 65_536:
                     return {}
                 raw = self.rfile.read(length)
@@ -1077,7 +1163,11 @@ class HyperDiveUiServer:
 
 
 def open_companion_window(url: str) -> str:
-    """Open the Companion UI in clean Edge --app mode if available, else default browser."""
+    """Open the Companion UI as a compact bottom-right floating dock (never blocks center screen)."""
+    sw, sh = get_primary_screen_size()
+    dock_w, dock_h = 460, 440
+    pos_x = max(20, sw - dock_w - 24)
+    pos_y = max(20, sh - dock_h - 64)
     candidates = [
         Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
         Path(os.environ.get("ProgramFiles", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
@@ -1085,7 +1175,12 @@ def open_companion_window(url: str) -> str:
     for edge in candidates:
         if edge.is_file():
             subprocess.Popen(
-                [str(edge), f"--app={url}", "--window-size=980,760"],
+                [
+                    str(edge),
+                    f"--app={url}",
+                    f"--window-size={dock_w},{dock_h}",
+                    f"--window-position={pos_x},{pos_y}",
+                ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )

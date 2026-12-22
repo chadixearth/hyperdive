@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -225,21 +226,54 @@ class ActionStep:
         btn = str(data.get("button", "left")).strip().lower()
         if btn not in ("left", "right", "middle"):
             btn = "left"
-        raw_pts = data.get("points") or []
+        raw_pts = data.get("points") or data.get("path") or []
         pts: list[tuple[int, int]] = []
         if isinstance(raw_pts, list):
             for p in raw_pts:
                 if isinstance(p, (list, tuple)) and len(p) >= 2:
-                    pts.append((int(p[0]), int(p[1])))
+                    pts.append((int(round(float(p[0]))), int(round(float(p[1])))))
                 elif isinstance(p, dict) and "x" in p and "y" in p:
-                    pts.append((int(p["x"]), int(p["y"])))
+                    pts.append((int(round(float(p["x"]))), int(round(float(p["y"])))))
+        if not pts and data.get("start") and data.get("end"):
+            s, e = data["start"], data["end"]
+            if isinstance(s, (list, tuple)) and isinstance(e, (list, tuple)) and len(s) >= 2 and len(e) >= 2:
+                pts = [(int(round(float(s[0]))), int(round(float(s[1])))), (int(round(float(e[0]))), int(round(float(e[1]))))]
         if not pts and data.get("x") is not None and data.get("y") is not None and data.get("to_x") is not None and data.get("to_y") is not None:
-            pts = [(int(data["x"]), int(data["y"])), (int(data["to_x"]), int(data["to_y"]))]
+            pts = [
+                (int(round(float(data["x"]))), int(round(float(data["y"])))),
+                (int(round(float(data["to_x"]))), int(round(float(data["to_y"])))),
+            ]
+        # Geometric shape shorthand for op='drag' (circle / smile / rect) -> crisp multi-point strokes!
+        shape = str(data.get("shape", "")).strip().lower()
+        if op == ActionOp.DRAG and not pts and shape and data.get("x") is not None and data.get("y") is not None:
+            cx = float(data["x"])
+            cy = float(data["y"])
+            rad = max(6.0, min(400.0, float(data.get("radius", data.get("r", 40)))))
+            if shape == "circle":
+                steps = 24
+                pts = [
+                    (int(round(cx + rad * math.cos(2.0 * math.pi * i / steps))),
+                     int(round(cy + rad * math.sin(2.0 * math.pi * i / steps))))
+                    for i in range(steps + 1)
+                ]
+            elif shape in ("smile", "arc"):
+                steps = 12
+                pts = [
+                    (int(round(cx + rad * math.cos(math.pi * (0.15 + 0.70 * i / steps)))),
+                     int(round(cy + rad * math.sin(math.pi * (0.15 + 0.70 * i / steps)))))
+                    for i in range(steps + 1)
+                ]
+            elif shape in ("rect", "box", "square"):
+                w = max(10.0, float(data.get("w", data.get("width", rad * 2))))
+                h = max(10.0, float(data.get("h", data.get("height", rad * 2))))
+                x1, y1 = int(round(cx - w / 2)), int(round(cy - h / 2))
+                x2, y2 = int(round(cx + w / 2)), int(round(cy + h / 2))
+                pts = [(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)]
         return cls(
             op=op,
             id=int(data["id"]) if data.get("id") is not None else None,
-            x=int(data["x"]) if data.get("x") is not None else None,
-            y=int(data["y"]) if data.get("y") is not None else None,
+            x=int(round(float(data["x"]))) if data.get("x") is not None else None,
+            y=int(round(float(data["y"]))) if data.get("y") is not None else None,
             points=tuple(pts),
             button=btn,  # type: ignore[arg-type]
             text=str(data.get("text", "")),

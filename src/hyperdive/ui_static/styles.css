@@ -45,22 +45,77 @@ body {
 }
 
 .shell {
-  max-width: 980px;
+  max-width: 520px;
   margin: 0 auto;
-  padding: 20px 24px 36px;
+  padding: 10px 12px 18px;
 }
 
 .topbar {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 14px 18px;
-  margin-bottom: 18px;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 10px;
+}
+
+.dock-tabs {
+  margin-bottom: 8px;
+  justify-content: space-between;
+}
+
+.dock-tabs .tab {
+  flex: 1;
+  text-align: center;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.prompt-bar {
+  display: flex;
+  gap: 6px;
+}
+
+.prompt-bar .goal-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+}
+
+.btn-sm {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.select-sm {
+  padding: 5px 8px;
+  font-size: 12px;
+  flex: 1;
+  min-width: 0;
+}
+
+.compact-head {
+  margin-bottom: 8px;
+  align-items: center;
+}
+
+.stack-gap {
+  margin-bottom: 10px;
+}
+
+.quick-actions-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.event-item.is-error {
+  border-color: #f5d0d0;
+  background: var(--pastel-red-bg);
 }
 
 .brand-group {
@@ -141,7 +196,7 @@ body {
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 20px 22px;
+  padding: 12px 14px;
   transition: box-shadow 200ms ease;
 }
 
@@ -150,7 +205,7 @@ body {
 }
 
 .composer-card {
-  margin-bottom: 16px;
+  margin-bottom: 10px;
 }
 
 .card-head {
@@ -393,8 +448,8 @@ code {
 .event-feed {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-height: 360px;
+  gap: 6px;
+  max-height: 210px;
   overflow-y: auto;
 }
 
