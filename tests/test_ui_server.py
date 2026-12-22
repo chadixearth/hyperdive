@@ -129,6 +129,19 @@ def test_ui_security_headers_host_check_csrf_and_key_hygiene(tmp_path: Path) -> 
             assert r_rfx.status_code == 200
             assert r_rfx.json()["skip_ads"] is True
 
+            # Real-time SSE push stream (/api/events) delivers immediate state event with strict CSP.
+            with client.stream("GET", "/api/events") as r_sse:
+                assert r_sse.status_code == 200
+                assert "text/event-stream" in r_sse.headers["content-type"]
+                assert r_sse.headers["content-security-policy"] == CSP_HEADER
+                lines = []
+                for line in r_sse.iter_lines():
+                    lines.append(line)
+                    if line.startswith("data:"):
+                        break
+                assert any(l == "event: state" for l in lines)
+                assert any(l.startswith("data:") and '"control_mode"' in l for l in lines)
+
             # 5. Saving an API key writes to .env (stripping newlines) and NEVER leaks value in /api/state.
             secret = "sk-never-leak-this-987654321"
             r_save = client.post(

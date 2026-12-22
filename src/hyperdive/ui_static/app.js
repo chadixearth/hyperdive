@@ -418,6 +418,25 @@
     }
   });
 
+  // Instant <5ms push updates via Server-Sent Events (with slow fallback poll only if SSE drops).
+  let sseConnected = false;
+  if (typeof window.EventSource === "function") {
+    const es = new EventSource("/api/events");
+    es.addEventListener("state", (evt) => {
+      sseConnected = true;
+      try {
+        renderState(JSON.parse(evt.data));
+      } catch (_err) {
+        // Ignore malformed frame.
+      }
+    });
+    es.onerror = () => {
+      sseConnected = false;
+    };
+  }
+
   pollState();
-  window.setInterval(pollState, 1200);
+  window.setInterval(() => {
+    if (!sseConnected) pollState();
+  }, 3000);
 })();

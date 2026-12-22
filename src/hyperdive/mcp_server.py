@@ -398,7 +398,10 @@ class HyperDiveMcpServer:
                 },
                 fallback_epoch=self.perception.clock.current,
             )
-            active_win = self._last_active_window or get_foreground_window_info()
+            # Always read live foreground window so post-open_app batches never fail on stale state.
+            live_win = self._get_active_window()
+            active_win = live_win if live_win.exe else (self._last_active_window or live_win)
+            self._last_active_window = active_win
             start_hwnd = active_win.hwnd
             pre_ver = (
                 self.perception.uia._events.version_for(start_hwnd)

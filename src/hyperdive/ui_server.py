@@ -188,6 +188,7 @@ class HyperDiveUiController:
         self._worker: threading.Thread | None = None
         self._events: deque[dict[str, Any]] = deque(maxlen=120)
         self._event_seq = 0
+        self._shutdown = False
         self._event_cond = threading.Condition(self._lock)
         self._perception: PerceptionEngine | None = None
         self._fallback_clock = EpochClock(initial=1)
@@ -254,6 +255,22 @@ class HyperDiveUiController:
             if meta:
                 entry["meta"] = meta
             self._events.append(entry)
+            self._event_cond.notify_all()
+
+    def wait_for_event_seq(self, since_seq: int, timeout: float = 15.0) -> tuple[int, bool]:
+        """Block until a new event arrives or controller shuts down (<1ms wake latency)."""
+        with self._event_cond:
+            if self._shutdown or self._event_seq > since_seq:
+                return self._event_seq, self._shutdown
+            self._event_cond.wait_for(
+                lambda: self._shutdown or self._event_seq > since_seq,
+                timeout=timeout,
+            )
+            return self._event_seq, self._shutdown
+
+    def notify_shutdown(self) -> None:
+        with self._event_cond:
+            self._shutdown = True
             self._event_cond.notify_all()
 
     def get_state(self) -> dict[str, Any]:
@@ -747,6 +764,7 @@ class HyperDiveUiController:
         return {"started": True, "provider": cfg.provider, "model": cfg.resolved_model(), "persistent_ws": True}
 
     def close(self) -> None:
+        self.notify_shutdown()
         self.stop_pip()
         if self._reflex_guard is not None:
             self._reflex_guard.stop()
@@ -896,6 +914,36 @@ class HyperDiveUiServer:
                     self._send_json(HTTPStatus.OK, parent.controller.get_state())
                     return
 
+                if path == "/api/events":
+                    self.send_response(int(HTTPStatus.OK))
+                    self._write_security_headers(no_store=True)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache, no-store")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    seq = 0
+                    try:
+                        while True:
+                            state = parent.controller.get_state()
+                            evts = state.get("events") or []
+                            if evts:
+                                seq = max(seq, int(evts[-1].get("seq", seq)))
+                            payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+                            self.wfile.write(f"event: state\ndata: {payload}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            new_seq, is_down = parent.controller.wait_for_event_seq(seq, timeout=15.0)
+                            if is_down:
+                                break
+                            if new_seq == seq:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                            else:
+                                seq = new_seq
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        pass
+                    self.close_connection = True
+                    return
+
                 if path == "/api/memory":
                     self._send_json(HTTPStatus.OK, parent.controller.get_memory())
                     return
@@ -1009,6 +1057,7 @@ class HyperDiveUiServer:
         self._httpd.serve_forever()
 
     def close(self) -> None:
+        self.controller.notify_shutdown()
         self._httpd.shutdown()
         self._httpd.server_close()
         if self._thread is not None and self._thread.is_alive():
