@@ -422,12 +422,37 @@ class Win32InputDriver:
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _BARE_WEB_URL_RE = re.compile(r"^(?:www\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/[^\s]*)?$")
+_APP_ALIASES: Final[dict[str, str]] = {
+    "camera": "microsoft.windows.camera:",
+    "camera.exe": "microsoft.windows.camera:",
+    "windowscamera.exe": "microsoft.windows.camera:",
+    "windows camera": "microsoft.windows.camera:",
+    "settings": "ms-settings:",
+    "windows settings": "ms-settings:",
+    "photos": "ms-photos:",
+    "clock": "ms-clock:",
+    "store": "ms-windows-store:",
+    "microsoft store": "ms-windows-store:",
+    "snipping tool": "ms-screenclip:",
+    "paint": "mspaint.exe",
+    "ms paint": "mspaint.exe",
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "explorer": "explorer.exe",
+    "file explorer": "explorer.exe",
+    "vscode": "code",
+    "vs code": "code",
+}
 _LOCAL_EXTS: Final[frozenset[str]] = frozenset(
     {
         ".exe",
         ".bat",
         ".cmd",
-        ".com",
         ".lnk",
         ".msc",
         ".txt",
@@ -446,13 +471,19 @@ _LOCAL_EXTS: Final[frozenset[str]] = frozenset(
 def split_open_app_target(app: str) -> tuple[str, str | None]:
     """Split an open_app target into (lpFile, lpParameters) for Windows ShellExecuteW.
 
-    Supports bare executables ('notepad.exe'), URIs ('https://youtube.com'), paths with spaces
-    ('C:\\Program Files\\...\\app.exe'), AND exe+URL combos ('chrome.exe youtube.com/results?...').
+    Supports UWP aliases ('camera' -> 'microsoft.windows.camera:'), bare executables
+    ('notepad.exe'), URIs ('https://youtube.com'), paths with spaces, AND exe+URL combos
+    ('chrome.exe youtube.com/results?...').
     """
     clean = app.strip()
     if not clean:
         raise ValueError("open_app requires a non-empty executable or URI")
-    if _URI_SCHEME_RE.match(clean) or clean.lower().startswith(("mailto:", "ms-settings:")):
+    low_whole = clean.lower()
+    if low_whole in _APP_ALIASES:
+        return _APP_ALIASES[low_whole], None
+    if _URI_SCHEME_RE.match(clean) or low_whole.startswith(
+        ("mailto:", "ms-", "microsoft.windows.")
+    ):
         return clean, None
     if Path(clean).exists():
         return clean, None
@@ -462,7 +493,8 @@ def split_open_app_target(app: str) -> tuple[str, str | None]:
         except ValueError:
             parts = clean.split()
         if len(parts) >= 2:
-            exe = parts[0].strip('"')
+            raw_exe = parts[0].strip('"')
+            exe = _APP_ALIASES.get(raw_exe.lower(), raw_exe)
             norm_args: list[str] = []
             for tok in parts[1:]:
                 unq = tok.strip('"')
@@ -476,11 +508,10 @@ def split_open_app_target(app: str) -> tuple[str, str | None]:
                 else:
                     norm_args.append(tok)
             return exe, " ".join(norm_args)
-    low_clean = clean.lower()
     if (
         "/" in clean
         and _BARE_WEB_URL_RE.match(clean)
-        and not any(low_clean.endswith(ext) for ext in _LOCAL_EXTS)
+        and not any(low_whole.endswith(ext) for ext in _LOCAL_EXTS)
     ):
         return f"https://{clean}", None
     return clean, None

@@ -242,3 +242,100 @@ def test_mcp_stdio_handshake_tools_and_safety_gates() -> None:
 
     # Last line was malformed JSON -> JSON-RPC -32700 Parse error
     assert replies[6]["error"]["code"] == -32700
+
+
+def test_focus_window_session_memory_tab_recovery_and_anti_duplicate_open_app() -> None:
+    perc = _FakePerception()
+    driver = _RecordingDriver()
+    focused_hwnds: list[int] = []
+
+    # Simulate Chrome HWND 501 currently showing "New Tab" (after previously showing ChatGPT!),
+    # plus Camera HWND 602 in foreground.
+    windows = [
+        {"hwnd": 602, "exe": "windowscamera.exe", "title": "Camera", "minimized": False, "rect": [0, 0, 1280, 720]},
+        {"hwnd": 501, "exe": "chrome.exe", "title": "New Tab - Google Chrome", "minimized": True, "rect": [0, 0, 1920, 1040]},
+    ]
+
+    # When HWND 501 is focused, perception sees the Chrome window with a ChatGPT TabItem!
+    def _step_with_tabs(**_kw):
+        if focused_hwnds and focused_hwnds[-1] == 501:
+            win = ActiveWindow("New Tab - Google Chrome", "chrome.exe", Rect(0, 0, 1920, 1040), hwnd=501)
+            nodes = [
+                UiNode(31, "TabItem", "ChatGPT", Rect(100, 10, 160, 32), src="uia"),
+                UiNode(32, "TabItem", "New Tab", Rect(270, 10, 140, 32), src="uia"),
+            ]
+        else:
+            win = ActiveWindow("ChatGPT - Google Chrome", "chrome.exe", Rect(0, 0, 1920, 1040), hwnd=501)
+            nodes = [UiNode(10, "Document", "ChatGPT", Rect(0, 80, 1920, 960), src="uia")]
+        delta = ScreenDelta(
+            epoch=perc.clock.current,
+            ts_ms=1797950123456,
+            screen=(1920, 1080),
+            active_window=win,
+            mode="full",
+            added=nodes,
+        )
+        return _FakeStep(delta=delta, frame=_FakeFrame())
+
+    perc.step = _step_with_tabs  # type: ignore[method-assign]
+
+    srv = HyperDiveMcpServer(
+        perception=perc,  # type: ignore[arg-type]
+        control_mode=ControlMode.CONTROL,
+        driver=driver,
+        enable_hud=False,
+        enable_killswitch=False,
+        get_active_window=lambda: ActiveWindow("Camera", "windowscamera.exe", Rect(0, 0, 1280, 720), hwnd=602),
+        list_windows_fn=lambda: windows,
+        focus_hwnd_fn=lambda h: (focused_hwnds.append(h), True)[1],
+        memory=ProceduralMemory(":memory:"),
+    )
+
+    # Step 1: Observe ChatGPT on HWND 501 earlier in the session -> stored in _window_memory!
+    d1 = srv.call_tool("get_screen_delta", {"force_full": True})
+    assert len(d1["open_windows"]) == 2
+    assert 501 in srv._window_memory
+
+    # Step 2: Later, while on Camera, Chrome switched to "New Tab". Asking focus_window("ChatGPT")
+    # finds HWND 501 via _window_memory, focuses it, AND clicks the "ChatGPT" TabItem!
+    res_focus = srv.call_tool("focus_window", {"query": "ChatGPT"})
+    assert res_focus["focused"] is True
+    assert focused_hwnds[-1] == 501
+    assert res_focus["switched_tab"] == "ChatGPT"
+    assert ("click", 180, 26, "left", 1) in driver.events
+
+    # Step 3: Anti-duplicate open_app — calling open_app("chrome.exe") or open_app("https://chatgpt.com")
+    # focuses existing HWND 501 instead of spawning a duplicate Chrome window!
+    prev_events = len(driver.events)
+    res_dup = srv.call_tool(
+        "act_batch",
+        {"epoch": perc.clock.current, "actions": [{"op": "open_app", "app": "chrome.exe"}]},
+    )
+    assert res_dup["completed"] is True
+    assert res_dup["reused_existing_window"] is True
+    assert len(driver.events) == prev_events  # ZERO ShellExecuteW open_app calls!
+
+    res_dup_url = srv.call_tool(
+        "act_batch",
+        {"epoch": perc.clock.current, "actions": [{"op": "open_app", "app": "https://chatgpt.com"}]},
+    )
+    assert res_dup_url["completed"] is True
+    assert res_dup_url["reused_existing_window"] is True
+    assert len(driver.events) == prev_events
+
+    # Step 4: Deep search URL still launches normally via open_app (NOT intercepted as duplicate!).
+    res_search = srv.call_tool(
+        "act_batch",
+        {
+            "epoch": perc.clock.current,
+            "actions": [{"op": "open_app", "app": "https://www.youtube.com/results?search_query=MrBeast"}],
+        },
+    )
+    assert res_search["completed"] is True
+    assert res_search.get("reused_existing_window") is not True
+    assert driver.events[-1] == ("open_app", "https://www.youtube.com/results?search_query=MrBeast")
+
+    # Step 5: Session context summary preserves open windows & recent history across reconnects.
+    ctx = srv.session_context_summary()
+    assert "OPEN WINDOWS RIGHT NOW" in ctx
+    assert "RECENT ACTIONS THIS SESSION" in ctx

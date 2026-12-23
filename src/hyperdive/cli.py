@@ -632,8 +632,8 @@ def main(argv: list[str] | None = None) -> int:
             ws_url=ws_url,
             voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
             thinking_level="MINIMAL",
-            proactive_video=True,
-            video_fps=1.0,
+            proactive_video=False,
+            video_fps=0.5,
         )
         mode = ControlMode.CONTROL if args.control else ControlMode.TUTOR
         tool_srv = HyperDiveMcpServer(control_mode=mode, enable_hud=not args.no_hud, enable_killswitch=True)

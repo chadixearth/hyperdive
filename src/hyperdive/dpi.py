@@ -40,6 +40,20 @@ _user32.IsWindowVisible.argtypes = [wintypes.HWND]
 _user32.IsWindowVisible.restype = wintypes.BOOL
 _user32.IsIconic.argtypes = [wintypes.HWND]
 _user32.IsIconic.restype = wintypes.BOOL
+_user32.IsWindow.argtypes = [wintypes.HWND]
+_user32.IsWindow.restype = wintypes.BOOL
+_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.ShowWindow.restype = wintypes.BOOL
+_user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_user32.SetForegroundWindow.restype = wintypes.BOOL
+_user32.BringWindowToTop.argtypes = [wintypes.HWND]
+_user32.BringWindowToTop.restype = wintypes.BOOL
+_user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+_user32.AttachThreadInput.restype = wintypes.BOOL
+_user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+_user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+_user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.GetWindowLongW.restype = ctypes.c_long
 _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 _user32.GetProcessWindowStation.argtypes = []
@@ -238,3 +252,145 @@ def enumerate_visible_windows(exclude_hwnds: set[int] | None = None) -> list[Act
     cb = _WNDENUMPROC(_callback)
     _user32.EnumWindows(cb, 0)
     return windows
+
+
+_GWL_EXSTYLE: Final[int] = -20
+_WS_EX_TOOLWINDOW: Final[int] = 0x00000080
+_SW_RESTORE: Final[int] = 9
+_SW_SHOW: Final[int] = 5
+_IGNORED_SHELL_EXES: Final[frozenset[str]] = frozenset(
+    {"textinputhost.exe", "shellexperiencehost.exe", "searchhost.exe", "startmenuexperiencehost.exe"}
+)
+
+
+def enumerate_app_windows(
+    *,
+    include_minimized: bool = True,
+    exclude_titles: tuple[str, ...] = ("HyperDive Companion", "HyperDive"),
+) -> list[dict[str, object]]:
+    """List real user application windows (including minimized) in Z-order for fast switching."""
+    enable_per_monitor_dpi_v2()
+    results: list[dict[str, object]] = []
+    ex_low = tuple(t.lower() for t in exclude_titles)
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        h = int(hwnd)
+        if not _user32.IsWindowVisible(h) or _is_window_cloaked(h):
+            return True
+        exstyle = int(_user32.GetWindowLongW(h, _GWL_EXSTYLE))
+        if exstyle & _WS_EX_TOOLWINDOW:
+            return True
+        minimized = bool(_user32.IsIconic(h))
+        if minimized and not include_minimized:
+            return True
+        info = get_window_info(h)
+        if info is None:
+            return True
+        title = info.title.strip()
+        if not title:
+            return True
+        if info.exe in _IGNORED_SHELL_EXES:
+            return True
+        t_low = title.lower()
+        if any(t_low == ex or t_low.startswith("hyperdive ") for ex in ex_low):
+            return True
+        if not minimized and info.rect.is_empty:
+            return True
+        results.append(
+            {
+                "hwnd": h,
+                "title": title,
+                "exe": info.exe,
+                "minimized": minimized,
+                "rect": info.rect.to_list(),
+            }
+        )
+        return True
+
+    cb = _WNDENUMPROC(_callback)
+    _user32.EnumWindows(cb, 0)
+    return results
+
+
+def focus_window_hwnd(hwnd: int) -> bool:
+    """Reliably restore (if minimized) and focus a Win32 top-level window in <5ms."""
+    h = int(hwnd)
+    if not h or not _user32.IsWindow(h):
+        return False
+    if _user32.IsIconic(h):
+        _user32.ShowWindow(h, _SW_RESTORE)
+    else:
+        _user32.ShowWindow(h, _SW_SHOW)
+
+    fg = _user32.GetForegroundWindow()
+    if int(fg or 0) == h:
+        return True
+
+    cur_tid = _kernel32.GetCurrentThreadId()
+    fg_tid = _user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    tgt_tid = _user32.GetWindowThreadProcessId(h, None)
+
+    attached_fg = False
+    attached_tgt = False
+    try:
+        _user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(_user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
+            attached_tgt = bool(_user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        _user32.BringWindowToTop(h)
+        ok = bool(_user32.SetForegroundWindow(h))
+        if not ok:
+            # Fallback pulse for Windows foreground lock: minimize/restore-free bring-to-top retry.
+            _user32.ShowWindow(h, _SW_RESTORE)
+            ok = bool(_user32.SetForegroundWindow(h))
+        return ok or int(_user32.GetForegroundWindow() or 0) == h
+    finally:
+        if attached_tgt:
+            _user32.AttachThreadInput(cur_tid, tgt_tid, False)
+        if attached_fg:
+            _user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+
+def find_matching_window(
+    query: str,
+    windows: list[dict[str, object]] | None = None,
+) -> dict[str, object] | None:
+    """Rank and return the best open window matching a title or executable query."""
+    q = query.strip().lower()
+    if not q:
+        return None
+    q_stem = q[:-4] if q.endswith(".exe") else q
+    tokens = [tok for tok in q.replace(".exe", "").replace("-", " ").split() if len(tok) >= 2]
+    pool = windows if windows is not None else enumerate_app_windows(include_minimized=True)
+
+    best: dict[str, object] | None = None
+    best_score = 0
+    for idx, win in enumerate(pool):
+        title = str(win.get("title", "")).lower()
+        exe = str(win.get("exe", "")).lower()
+        exe_stem = exe[:-4] if exe.endswith(".exe") else exe
+        score = 0
+        if q == title or q == exe or q_stem == exe_stem:
+            score += 120
+        if q in title:
+            score += 90
+        elif q_stem and len(q_stem) >= 3 and q_stem in title:
+            score += 75
+        if q_stem and q_stem == exe_stem:
+            score += 80
+        elif q_stem and len(q_stem) >= 3 and q_stem in exe_stem:
+            score += 50
+        if tokens:
+            hits = sum(1 for tok in tokens if tok in title or tok in exe_stem)
+            if hits == len(tokens):
+                score += 65
+            elif hits > 0:
+                score += hits * 20
+        if score > 0:
+            # Slight preference for higher Z-order (more recently used window).
+            score += max(0, 15 - idx)
+            if score > best_score:
+                best_score = score
+                best = win
+    return best

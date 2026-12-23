@@ -69,5 +69,10 @@ def test_split_open_app_target_handles_exe_with_url_and_uris() -> None:
         "https://example.com --new-window",
     )
     assert split_open_app_target("youtube.com/watch?v=123") == ("https://youtube.com/watch?v=123", None)
+    assert split_open_app_target("camera") == ("microsoft.windows.camera:", None)
+    assert split_open_app_target("Windows Camera") == ("microsoft.windows.camera:", None)
+    assert split_open_app_target("settings") == ("ms-settings:", None)
+    assert split_open_app_target("paint") == ("mspaint.exe", None)
+    assert split_open_app_target("chrome youtube.com") == ("chrome.exe", "https://youtube.com")
     with pytest.raises(ValueError):
         split_open_app_target("   ")

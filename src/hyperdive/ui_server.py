@@ -262,6 +262,7 @@ class HyperDiveUiController:
         self._reflex_guard: ReflexGuard | None = None
         self._reflex_cfg = ReflexConfig(skip_ads=True, dismiss_modals=True, dismiss_cookies=False)
         self._live_session: PersistentLiveSession | None = None
+        self._live_tool_srv: HyperDiveMcpServer | None = None
         self._live_audio_player: WinMmPcmPlayer | None = None
         self._live_mic: WinMmMicRecorder | None = None
         self._voice_live_active: bool = False
@@ -433,14 +434,29 @@ class HyperDiveUiController:
             return None
         return pip.capture_preview_png()
 
+    def _ensure_live_tool_srv(self, perc: PerceptionEngine, mode: ControlMode) -> HyperDiveMcpServer:
+        """Keep ONE persistent MCP tool server across chat + voice turns so session/window memory survives."""
+        if self._live_tool_srv is None:
+            self._live_tool_srv = HyperDiveMcpServer(
+                perception=perc,
+                control_mode=mode,
+                enable_hud=False,
+                enable_killswitch=False,
+                memory=self._memory,
+            )
+        else:
+            with self._live_tool_srv._mode_lock:
+                self._live_tool_srv._control_mode = mode
+        return self._live_tool_srv
+
     def set_mode(self, mode_str: str) -> dict[str, Any]:
         target = ControlMode(mode_str.strip().lower())
         with self._lock:
             self._control_mode = target
-            v_srv = getattr(self, "_voice_tool_srv", None)
-        if v_srv is not None:
-            with v_srv._mode_lock:
-                v_srv._control_mode = target
+            live_srv = self._live_tool_srv
+        if live_srv is not None:
+            with live_srv._mode_lock:
+                live_srv._control_mode = target
         if self._perception is not None and self._perception.hud is not None:
             self._perception.hud.set_boxes(
                 [],
@@ -504,8 +520,8 @@ class HyperDiveUiController:
             ws_url=ws_url or None,
             voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
             thinking_level="MINIMAL",
-            proactive_video=True,
-            video_fps=1.0,
+            proactive_video=False,
+            video_fps=0.5,
         )
 
         if self._live_audio_player is None:
@@ -514,19 +530,7 @@ class HyperDiveUiController:
             except Exception:
                 self._live_audio_player = None
 
-        if self._live_session is not None:
-            self._live_session.close()
-            self._live_session = None
-
-        tool_srv = HyperDiveMcpServer(
-            perception=perc,
-            control_mode=cur_ctrl_mode,
-            enable_hud=False,
-            enable_killswitch=False,
-            memory=self._memory,
-        )
-        # Keep tool_srv synced with live Tutor/Control toggles during voice conversation!
-        self._voice_tool_srv = tool_srv
+        tool_srv = self._ensure_live_tool_srv(perc, cur_ctrl_mode)
 
         in_tx_buf: list[str] = []
         out_tx_buf: list[str] = []
@@ -571,29 +575,47 @@ class HyperDiveUiController:
             except Exception:
                 return None
 
-        adapter = (
-            GeminiLiveAdapter(
-                cfg,
-                epoch_clock=perc.clock,
-                tool_server=tool_srv,
-                audio_player=self._live_audio_player,
+        session_key = f"{cfg.provider}:{cfg.resolved_model()}:MINIMAL"
+        if (
+            self._live_session is not None
+            and self._live_session.connected
+            and self._live_provider_key == session_key
+            and self._live_session.adapter.config.input_mode == "voice"
+        ):
+            # Preserve warm WebSocket + full conversation memory across Mute/Unmute and Chat<->Mic!
+            session = self._live_session
+            adapter = session.adapter
+            adapter.config.speak_audio = True
+            adapter.audio_player = self._live_audio_player
+            adapter.playback._on_clear = self._live_audio_player.reset if self._live_audio_player is not None else None
+            session._on_event = _on_voice_ev
+        else:
+            if self._live_session is not None:
+                self._live_session.close()
+                self._live_session = None
+            adapter = (
+                GeminiLiveAdapter(
+                    cfg,
+                    epoch_clock=perc.clock,
+                    tool_server=tool_srv,
+                    audio_player=self._live_audio_player,
+                )
+                if cfg.provider == "gemini_live"
+                else OpenAiRealtimeOmniAdapter(
+                    cfg,
+                    epoch_clock=perc.clock,
+                    tool_server=tool_srv,
+                    audio_player=self._live_audio_player,
+                )
             )
-            if cfg.provider == "gemini_live"
-            else OpenAiRealtimeOmniAdapter(
-                cfg,
-                epoch_clock=perc.clock,
-                tool_server=tool_srv,
-                audio_player=self._live_audio_player,
+            session = PersistentLiveSession(
+                adapter,
+                frame_provider=_changed_frame,
+                on_event=_on_voice_ev,
             )
-        )
-        session = PersistentLiveSession(
-            adapter,
-            frame_provider=_changed_frame,
-            on_event=_on_voice_ev,
-        )
-        session.start(timeout_s=10.0)
-        self._live_session = session
-        self._live_provider_key = f"voice:{cfg.provider}:{cur_ctrl_mode.value}"
+            session.start(timeout_s=10.0)
+            self._live_session = session
+            self._live_provider_key = session_key
 
         # Send initial screen frame so Gemini sees your desktop the instant you start talking!
         try:
@@ -966,18 +988,22 @@ class HyperDiveUiController:
 
         # Live-verified on gemini-4-live: MINIMAL is reliable + sub-400ms with tools (LOW/MEDIUM trigger
         # server-side errors on tool calls); deep reasoning routes through the `smart_plan` tool.
+        # Keep input_mode="voice" on gemini_live so switching seamlessly between Chat and Talk (Mic)
+        # reuses the EXACT same warm WebSocket with full conversation memory!
         thinking_lvl = "MINIMAL"
         speak_out = cur_input_mode in ("chat_speak", "voice")
         cfg = LiveSessionConfig(
             provider="gemini_live" if provider == "gemini_live" else "qwen_omni",
-            input_mode="voice" if cur_input_mode == "voice" else "chat",
+            input_mode="voice" if provider == "gemini_live" else ("voice" if cur_input_mode == "voice" else "chat"),
             speak_audio=speak_out,
             api_key=api_key,
             ws_url=ws_url or None,
             voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
             thinking_level=thinking_lvl,  # type: ignore[arg-type]
+            proactive_video=False,
+            video_fps=0.5,
         )
-        session_key = f"{cfg.provider}:{cur_input_mode}:{cfg.resolved_model()}:{thinking_lvl}:{cur_ctrl_mode.value}"
+        session_key = f"{cfg.provider}:{cfg.resolved_model()}:{thinking_lvl}"
         reused = bool(self._live_session and self._live_session.connected and self._live_provider_key == session_key)
         self._push_event(
             "run_start",
@@ -1033,33 +1059,30 @@ class HyperDiveUiController:
                     return None
 
             try:
-                reuse_voice_ws = bool(
-                    self._voice_live_active
-                    and self._live_session is not None
+                tool_srv = self._ensure_live_tool_srv(perc, cur_ctrl_mode)
+                if speak_out and self._live_audio_player is None:
+                    try:
+                        self._live_audio_player = WinMmPcmPlayer()
+                    except Exception:
+                        self._live_audio_player = None
+
+                if (
+                    self._live_session is not None
                     and self._live_session.connected
-                    and self._live_provider_key.startswith(f"voice:{cfg.provider}:")
-                )
-                if not reuse_voice_ws and (
-                    self._live_session is None
-                    or not self._live_session.connected
-                    or self._live_provider_key != session_key
+                    and self._live_provider_key == session_key
                 ):
+                    # Reuse warm WebSocket & full conversation memory; update speaker mute dynamically!
+                    ad = self._live_session.adapter
+                    ad.config.speak_audio = speak_out
+                    ad.audio_player = self._live_audio_player if speak_out else None
+                    ad.playback._on_clear = (
+                        self._live_audio_player.reset if (speak_out and self._live_audio_player is not None) else None
+                    )
+                else:
                     if self._voice_live_active:
                         self.stop_voice_session(quiet=True)
                     if self._live_session is not None:
                         self._live_session.close()
-                    if speak_out and self._live_audio_player is None:
-                        try:
-                            self._live_audio_player = WinMmPcmPlayer()
-                        except Exception:
-                            self._live_audio_player = None
-                    tool_srv = HyperDiveMcpServer(
-                        perception=perc,
-                        control_mode=cur_ctrl_mode,
-                        enable_hud=False,
-                        enable_killswitch=False,
-                        memory=self._memory,
-                    )
                     adapter = (
                         GeminiLiveAdapter(
                             cfg,
@@ -1078,6 +1101,7 @@ class HyperDiveUiController:
                     self._live_provider_key = session_key
 
                 # Attach this turn's real-time streaming callback (HUD subtitles + live SSE!).
+                prev_on_event = self._live_session._on_event
                 self._live_session._on_event = _on_live_event
                 if perc.hud is not None:
                     perc.hud.set_boxes([], banner=f"HyperDive: Working on '{goal[:60]}'...")
@@ -1092,6 +1116,8 @@ class HyperDiveUiController:
             except Exception as exc:
                 self._push_event("error", f"Live Omni error: {type(exc).__name__}: {exc}")
             finally:
+                if self._voice_live_active and self._live_session is not None and prev_on_event is not None:
+                    self._live_session._on_event = prev_on_event
                 _restore_companion_windows(hidden_hwnds)
                 with self._lock:
                     self._running = False

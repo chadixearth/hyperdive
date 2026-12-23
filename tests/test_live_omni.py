@@ -150,9 +150,10 @@ def test_gemini_live_chat_mode_websocket_tools_and_interruption() -> None:
         assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
         assert "outputAudioTranscription" in setup
         assert setup["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MINIMAL"
-        assert setup["proactivity"] == {"proactiveVideo": True}
+        # Proactive video is disabled by default so Gemini never babbles unprompted on pixel changes!
+        assert "proactivity" not in setup
         decl_names = {d["name"] for d in setup["tools"][0]["functionDeclarations"]}
-        assert {"get_screen_delta", "act_batch", "highlight", "watch_reflex"} <= decl_names
+        assert {"focus_window", "get_screen_delta", "act_batch", "highlight", "watch_reflex"} <= decl_names
         # Blocking tool calls (no NON_BLOCKING) so Gemini waits for toolResponse before turnComplete!
         assert "behavior" not in setup["tools"][0]["functionDeclarations"][0]
 
@@ -381,6 +382,24 @@ def test_persistent_live_session_streams_16khz_pcm_audio_and_audio_end() -> None
         assert len(received_audio) == 1
         assert received_audio[0]["mimeType"] == "audio/pcm;rate=16000"
         assert base64.b64decode(received_audio[0]["data"]) == chunk
+
+        # Verify pre-tool audio flush cuts accidental filler playback immediately when a toolCall arrives!
+        adapter.playback.enqueue(b"\x01\x02" * 500)
+        assert adapter.playback.buffered_bytes > 0
+
+        class _FakeWs:
+            sent: list[str] = []
+
+            async def send(self, payload: str) -> None:
+                self.sent.append(payload)
+
+        asyncio.run(
+            adapter.handle_server_message(
+                _FakeWs(),
+                {"toolCall": {"functionCalls": [{"id": "c1", "name": "focus_window", "args": {"list_only": True}}]}},
+            )
+        )
+        assert adapter.playback.buffered_bytes == 0
     finally:
         session.close()
         async def _shutdown_srv() -> None:

@@ -7,6 +7,7 @@ without ever touching, scraping, or proxying user subscription credentials.
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import sys
 import threading
@@ -17,10 +18,15 @@ from hyperdive import __version__
 from hyperdive.canvas_draw import image_to_cf_dib, render_vector_scene
 from hyperdive.capture import encode_visual_crop
 from hyperdive.config import resolve_provider
-from hyperdive.dpi import get_foreground_window_info
+from hyperdive.dpi import (
+    enumerate_app_windows,
+    find_matching_window,
+    focus_window_hwnd,
+    get_foreground_window_info,
+)
 from hyperdive.engine import PerceptionEngine
 from hyperdive.executor import SpeculativeExecutor
-from hyperdive.input_os import InputDriver, Win32InputDriver
+from hyperdive.input_os import InputDriver, Win32InputDriver, split_open_app_target
 from hyperdive.memory import ProceduralMemory, RecordedStep
 from hyperdive.policy import ConfirmCallback, SafetyPolicy, native_confirm_dialog
 from hyperdive.protocol import (
@@ -326,6 +332,35 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "focus_window",
+        "description": (
+            "List currently open/minimized desktop windows or instantly switch focus (<5ms) back to an "
+            "ALREADY OPEN window/tab (e.g. 'ChatGPT', 'Chrome', 'Camera', 'Paint', 'VS Code') using live "
+            "titles AND session memory — ALWAYS prefer this over open_app when returning to an existing app or page!"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "default": "",
+                    "description": "App name, website/tab title, or executable to switch to (e.g. 'ChatGPT', 'Chrome', 'Camera').",
+                },
+                "hwnd": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Optional exact window handle (hwnd) from open_windows or session_history.",
+                },
+                "list_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, only list open windows and recent session actions without switching focus.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -343,6 +378,8 @@ class HyperDiveMcpServer:
         enable_hud: bool = True,
         enable_killswitch: bool = True,
         get_active_window: Callable | None = None,
+        list_windows_fn: Callable[[], list[dict[str, Any]]] | None = None,
+        focus_hwnd_fn: Callable[[int], bool] | None = None,
         memory: ProceduralMemory | None = None,
         enable_memory: bool = True,
     ) -> None:
@@ -361,6 +398,15 @@ class HyperDiveMcpServer:
         self._node_map: dict[int, UiNode] = {}
         self._last_active_window = None
         self._get_active_window = get_active_window or get_foreground_window_info
+        if list_windows_fn is not None:
+            self._list_windows = list_windows_fn
+        elif driver is None:
+            self._list_windows = lambda: enumerate_app_windows(include_minimized=True)
+        else:
+            self._list_windows = lambda: []
+        self._focus_hwnd = focus_hwnd_fn or focus_window_hwnd
+        self._session_log: deque[dict[str, Any]] = deque(maxlen=25)
+        self._window_memory: dict[int, dict[str, Any]] = {}
 
         if self.perception.killswitch is not None:
             self.perception.killswitch._mode_toggle_callback = self.toggle_control_mode
@@ -400,7 +446,124 @@ class HyperDiveMcpServer:
         for node in delta.added:
             self._node_map[node.id] = node
         self._last_active_window = delta.active_window
+        self._remember_window(delta.active_window)
         return {str(nid): n.signature() for nid, n in self._node_map.items()}
+
+    def _remember_window(self, win: Any) -> None:
+        hwnd = int(getattr(win, "hwnd", 0) or 0)
+        title = str(getattr(win, "title", "") or "").strip()
+        exe = str(getattr(win, "exe", "") or "").strip().lower()
+        if not hwnd or not (title or exe):
+            return
+        entry = self._window_memory.get(hwnd)
+        if entry is None:
+            self._window_memory[hwnd] = {
+                "hwnd": hwnd,
+                "exe": exe,
+                "title": title,
+                "titles_seen": [title] if title else [],
+                "last_ts": time.time(),
+            }
+        else:
+            entry["exe"] = exe or entry["exe"]
+            entry["title"] = title or entry["title"]
+            entry["last_ts"] = time.time()
+            seen: list[str] = entry["titles_seen"]
+            if title and title not in seen:
+                seen.append(title)
+                if len(seen) > 12:
+                    del seen[:-12]
+
+    def _record_session_event(self, tool: str, summary: str, win: Any = None) -> None:
+        w = win or self._last_active_window
+        self._remember_window(w)
+        self._session_log.append(
+            {
+                "ts": time.strftime("%H:%M:%S"),
+                "tool": tool,
+                "summary": summary[:140],
+                "window": str(getattr(w, "title", "") or "")[:80],
+                "exe": str(getattr(w, "exe", "") or ""),
+                "hwnd": int(getattr(w, "hwnd", 0) or 0),
+            }
+        )
+
+    def _compact_open_windows(self, limit: int = 10) -> list[dict[str, Any]]:
+        try:
+            wins = self._list_windows()
+        except Exception:
+            return []
+        out: list[dict[str, Any]] = []
+        for w in wins[:limit]:
+            out.append(
+                {
+                    "hwnd": int(w.get("hwnd", 0)),
+                    "exe": str(w.get("exe", "")),
+                    "title": str(w.get("title", ""))[:80],
+                    "minimized": bool(w.get("minimized", False)),
+                }
+            )
+        return out
+
+    def session_context_summary(self) -> str:
+        """Compact snapshot of open windows & recent actions for Live session continuity."""
+        lines: list[str] = []
+        wins = self._compact_open_windows(limit=10)
+        if wins:
+            lines.append(
+                "OPEN WINDOWS RIGHT NOW: "
+                + "; ".join(
+                    f"[{w['hwnd']}] {w['title']} ({w['exe']}{' MINIMIZED' if w['minimized'] else ''})"
+                    for w in wins
+                )
+            )
+        if self._session_log:
+            recent = list(self._session_log)[-8:]
+            lines.append(
+                "RECENT ACTIONS THIS SESSION: "
+                + " | ".join(
+                    f"{e['ts']} {e['tool']} in {e['window'] or e['exe']}: {e['summary']}"
+                    for e in recent
+                )
+            )
+        return "\n".join(lines)
+
+    def _match_open_or_remembered_window(
+        self,
+        *,
+        query: str = "",
+        hwnd: int = 0,
+        wins: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        pool = wins if wins is not None else self._list_windows()
+        if hwnd:
+            for w in pool:
+                if int(w.get("hwnd", 0)) == int(hwnd):
+                    return w
+        q = query.strip()
+        if not q:
+            return None
+        direct = find_matching_window(q, pool)
+        if direct is not None:
+            return direct
+        # Fallback to Session Window Memory: e.g. Chrome HWND previously showed "ChatGPT - Google Chrome"
+        # even if the user later switched tabs inside that same Chrome window!
+        q_low = q.lower()
+        q_tokens = [tok for tok in q_low.replace("-", " ").split() if len(tok) >= 2]
+        live_by_hwnd = {int(w.get("hwnd", 0)): w for w in pool}
+        best_mem: tuple[float, dict[str, Any]] | None = None
+        for mem_hwnd, meta in self._window_memory.items():
+            live = live_by_hwnd.get(mem_hwnd)
+            if live is None:
+                continue
+            titles_blob = " ".join(meta.get("titles_seen") or []).lower()
+            exe = str(meta.get("exe", "")).lower()
+            matched = q_low in titles_blob or (q_tokens and all(tok in titles_blob or tok in exe for tok in q_tokens))
+            if matched:
+                ts = float(meta.get("last_ts", 0.0))
+                if best_mem is None or ts > best_mem[0]:
+                    best_mem = (ts, live)
+        return best_mem[1] if best_mem is not None else None
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         args = arguments or {}
@@ -416,12 +579,90 @@ class HyperDiveMcpServer:
                 "control_mode": self.control_mode.value,
                 "delta": step.delta.to_dict(),
                 "node_hashes": hashes,
+                "open_windows": self._compact_open_windows(limit=10),
+                "recent_history": list(self._session_log)[-6:],
                 "timings_ms": {
                     "uia": round(step.uia_ms, 2),
                     "capture": round(step.capture_ms, 2),
                     "ocr": round(step.ocr_ms, 2),
                     "total": round(step.total_ms, 2),
                 },
+            }
+
+        if name == "focus_window":
+            query = str(args.get("query", "")).strip()
+            req_hwnd = int(args.get("hwnd", 0) or 0)
+            list_only = bool(args.get("list_only", False))
+            wins = self._list_windows()
+            compact_wins = [
+                {
+                    "hwnd": int(w.get("hwnd", 0)),
+                    "exe": str(w.get("exe", "")),
+                    "title": str(w.get("title", ""))[:80],
+                    "minimized": bool(w.get("minimized", False)),
+                }
+                for w in wins[:15]
+            ]
+            if list_only or (not query and not req_hwnd):
+                return {
+                    "control_mode": self.control_mode.value,
+                    "open_windows": compact_wins,
+                    "recent_history": list(self._session_log)[-8:],
+                }
+            target = self._match_open_or_remembered_window(query=query, hwnd=req_hwnd, wins=wins)
+            if target is None:
+                return {
+                    "focused": False,
+                    "reason": f"no_matching_window:{query or req_hwnd}",
+                    "open_windows": compact_wins,
+                    "recent_history": list(self._session_log)[-8:],
+                }
+            if self.control_mode != ControlMode.CONTROL:
+                return {
+                    "focused": False,
+                    "tutor_mode": True,
+                    "matched_window": target,
+                    "open_windows": compact_wins,
+                }
+            target_hwnd = int(target.get("hwnd", 0))
+            ok = bool(self._focus_hwnd(target_hwnd))
+            time.sleep(0.06)
+            step = self.perception.step(force_full=True, update_hud=False)
+            hashes = self._refresh_node_map(step.delta)
+            switched_tab = ""
+            # If user asked for a specific site/tab (e.g. 'ChatGPT') inside an already-open browser
+            # window whose active tab is currently something else, click the matching UIA tab!
+            if ok and query and query.lower() not in (step.delta.active_window.title or "").lower():
+                q_low = query.lower()
+                for node in step.delta.added:
+                    if node.role in ("TabItem", "ListItem", "Button", "Hyperlink") and q_low in (node.name or "").lower():
+                        cx = node.rect.x + node.rect.w // 2
+                        cy = node.rect.y + node.rect.h // 2
+                        try:
+                            self.executor._driver.click(cx, cy)
+                            switched_tab = node.name
+                            time.sleep(0.08)
+                            step = self.perception.step(force_full=True, update_hud=False)
+                            hashes = self._refresh_node_map(step.delta)
+                        except Exception:
+                            pass
+                        break
+            self._record_session_event(
+                "focus_window",
+                f"focused '{target.get('title', '')}'" + (f" -> tab '{switched_tab}'" if switched_tab else ""),
+                step.delta.active_window,
+            )
+            return {
+                "focused": ok,
+                "switched_tab": switched_tab,
+                "window": {
+                    "hwnd": target_hwnd,
+                    "exe": str(target.get("exe", "")),
+                    "title": str(target.get("title", "")),
+                },
+                "delta": step.delta.to_dict(),
+                "node_hashes": hashes,
+                "open_windows": self._compact_open_windows(limit=10),
             }
 
         if name == "highlight":
@@ -492,6 +733,83 @@ class HyperDiveMcpServer:
                     return self.perception.uia._events.version_for(start_hwnd) != pre_ver
                 return False
 
+            # Smart anti-duplicate open_app: if batch is a single bare app launch (e.g., "chrome.exe",
+            # "camera", "notepad.exe") OR a bare site homepage (e.g., "https://chatgpt.com") and a
+            # matching window is ALREADY open on the desktop, focus that existing window in <5ms
+            # instead of spawning a duplicate Chrome/app window!
+            if (
+                self.control_mode == ControlMode.CONTROL
+                and len(batch.actions) == 1
+                and batch.actions[0].op.value == "open_app"
+                and batch.actions[0].app
+            ):
+                from urllib.parse import urlparse
+
+                raw_app = batch.actions[0].app.strip()
+                try:
+                    norm_target, norm_params = split_open_app_target(raw_app)
+                except ValueError:
+                    norm_target, norm_params = raw_app, None
+
+                match_queries: list[str] = []
+                low_t = norm_target.lower()
+                if norm_params is None and not low_t.startswith(("http://", "https://", "mailto:")):
+                    match_queries.append(raw_app)
+                    if norm_target != raw_app:
+                        match_queries.append(norm_target)
+                elif norm_params is None and low_t.startswith(("http://", "https://")):
+                    parsed = urlparse(norm_target)
+                    # Only treat root/homepage URLs (no deep path/query) as "switch to existing site".
+                    if (parsed.path in ("", "/")) and not parsed.query:
+                        host = (parsed.hostname or "").lower().removeprefix("www.")
+                        stem = host.split(".")[0] if host else ""
+                        if len(stem) >= 3:
+                            match_queries.append(stem)
+
+                existing = None
+                for mq in match_queries:
+                    try:
+                        existing = self._match_open_or_remembered_window(query=mq)
+                    except Exception:
+                        existing = None
+                    if existing is not None:
+                        break
+                if existing is not None:
+                    ex_hwnd = int(existing.get("hwnd", 0))
+                    t_foc = time.perf_counter()
+                    foc_ok = bool(self._focus_hwnd(ex_hwnd))
+                    foc_ms = (time.perf_counter() - t_foc) * 1000.0
+                    if foc_ok:
+                        time.sleep(0.06)
+                        step = self.perception.step(force_full=True, update_hud=False)
+                        hashes = self._refresh_node_map(step.delta)
+                        self._record_session_event(
+                            "act_batch",
+                            f"reused existing window '{existing.get('title', '')}' instead of launching duplicate {raw_app}",
+                            step.delta.active_window,
+                        )
+                        return {
+                            "control_mode": self.control_mode.value,
+                            "epoch": self.perception.clock.current,
+                            "completed": True,
+                            "precondition_ok": True,
+                            "halted_reason": "",
+                            "total_ms": round(foc_ms, 2),
+                            "reused_existing_window": True,
+                            "outcomes": [
+                                {
+                                    "index": 0,
+                                    "op": "focus_window",
+                                    "status": "executed",
+                                    "elapsed_ms": round(foc_ms, 2),
+                                    "detail": f"focused existing '{existing.get('title', '')}' ({existing.get('exe', '')})",
+                                }
+                            ],
+                            "delta": step.delta.to_dict(),
+                            "node_hashes": hashes,
+                            "open_windows": self._compact_open_windows(limit=10),
+                        }
+
             res = self.executor.execute_batch(
                 batch,
                 node_map=self._node_map,
@@ -546,6 +864,12 @@ class HyperDiveMcpServer:
                 step = self.perception.step(force_full=has_open_app, update_hud=False)
                 out["delta"] = step.delta.to_dict()
                 out["node_hashes"] = self._refresh_node_map(step.delta)
+                out["open_windows"] = self._compact_open_windows(limit=10)
+            self._record_session_event(
+                "act_batch",
+                batch.speech or ", ".join(f"{o.op.value}:{o.detail or o.status}" for o in res.outcomes[:4]),
+                self._last_active_window,
+            )
             return out
 
         if name == "wait_for_change":
@@ -586,6 +910,8 @@ class HyperDiveMcpServer:
                 "active_window": win.to_dict(),
                 "cached_nodes": len(self._node_map),
                 "last_abort": abort.reason.value if abort is not None else None,
+                "open_windows": self._compact_open_windows(limit=10),
+                "recent_history": list(self._session_log)[-8:],
                 "memory_stats": self.memory.stats() if self.memory is not None else {"skills": 0, "anchors": 0, "total_successes": 0},
             }
 

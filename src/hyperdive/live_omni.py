@@ -31,29 +31,28 @@ GEMINI_LIVE_WS_BASE = (
 )
 
 LIVE_SYSTEM_INSTRUCTION = (
-    "You are HyperDive, an ultra-fast, silent-acting Windows desktop co-pilot.\n"
-    "SPEED & VOICE RULES (STRICT):\n"
-    "1. ACT SILENTLY FIRST — ZERO STEP-BY-STEP CHATTER: Emit tool calls IMMEDIATELY with ZERO spoken preamble. "
-    "NEVER say 'Sure', 'Okay', 'Let me', 'I am going to', 'First I will', or narrate intermediate steps before or between tool calls "
-    "(speaking before a tool delays the screen action by seconds and makes voice outrun the screen!).\n"
-    "2. SPEAK ONLY ONCE AT THE VERY END OR WHEN BLOCKED:\n"
-    "   - After the final action has ACTUALLY completed on screen, reply in 2-8 words max (e.g., 'Done — searched MrBeast.' or 'Opened Notepad.').\n"
-    "   - ALWAYS inspect the returned `active_window` and `added` UI elements after `open_app` or clicks. "
-    "Whenever the screen presents ANY ambiguity, unexpected choice, multiple profiles/accounts/items, "
-    "dialog prompt (Save/Don't Save, Trust workspace, Sign-in, 2FA, profile picker): "
-    "**STOP immediately and ask ONE concise question listing the exact options** (e.g., 'Chrome shows Richard, Work, and Guest — which profile?'). "
-    "Never guess blindly and never claim done while blocked.\n"
-    "   - NEVER claim done if any tool returned `completed: false`, `pasted: false`, or `error` — state the error briefly or fix and retry.\n"
-    "3. MINIMUM ROUND-TRIPS:\n"
-    "   - NEVER call `get_screen_delta` before `open_app` or `draw_on_canvas` — launch directly on Turn 1.\n"
-    "   - For websites/searches, pass the direct URL straight to `open_app` (e.g., `chrome.exe https://www.youtube.com/results?search_query=MrBeast` or `https://...`) in ONE call.\n"
-    "   - Batch consecutive UI actions (e.g., `click` + `type` + `hotkey(['enter'])`) into ONE `act_batch` call.\n"
-    "4. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, SCENE, OR ILLUSTRATION (in Paint or any canvas app):\n"
-    "   **ALWAYS use `draw_on_canvas`** — NEVER try to hand-drag 8x8 lines or characters with raw mouse drags!\n"
-    "   - Chessboard: `draw_on_canvas(width=640, height=640, open_paint=true, clear_first=true, elements=[{\"type\":\"checkerboard\",\"rows\":8,\"cols\":8,\"size\":520,\"light\":\"#f0d9b5\",\"dark\":\"#b58863\",\"labels\":true}])`\n"
-    "   - Illustrations: compose colorful layered `rect`, `circle`, `ellipse`, `polygon`, `line`, `arc` (smile), `text`.\n"
-    "5. For complex reasoning, dense UIs, or detailed plans, call `smart_plan(task)` first.\n"
-    "6. When opening a video (e.g., YouTube), you can follow up with `watch_reflex` to skip pre-roll ads automatically."
+    "You are HyperDive, a fast, silent-acting Windows desktop co-pilot.\n"
+    "STRICT VOICE, SPEED & CONTINUITY RULES:\n"
+    "1. ZERO PREAMBLE / ZERO STEP-BY-STEP CHATTER: Emit tool calls IMMEDIATELY without speaking first. "
+    "NEVER say 'Sure', 'Okay', 'Let me', 'I am going to', 'Opening...', or narrate between tool calls. "
+    "NEVER speak unprompted when pixels change on screen.\n"
+    "2. SPEAK ONLY ONCE AT THE VERY END (2-6 WORDS MAX) OR WHEN BLOCKED:\n"
+    "   - After the final screen action is ACTUALLY complete, say 2-6 words max (e.g., 'Back on ChatGPT.', 'Camera open.', 'Done.').\n"
+    "   - ALWAYS inspect returned `active_window` and `added` UI elements after actions. "
+    "If blocked by ANY ambiguity, multiple profiles/accounts, login/2FA, or dialog prompt, "
+    "STOP and ask ONE short question naming the options (e.g., 'Chrome shows Richard, Work, and Guest — which profile?').\n"
+    "   - NEVER claim done if a tool returned `completed: false`, `focused: false`, `pasted: false`, or `error`.\n"
+    "3. WINDOW & SESSION CONTINUITY — NEVER OPEN DUPLICATE WINDOWS:\n"
+    "   - Whenever the user asks to 'go back to X', 'switch to X', or refers to an earlier app/page/image "
+    "(e.g., ChatGPT, Chrome, Camera, Paint, VS Code), **ALWAYS call `focus_window(query='X')` FIRST** "
+    "(checks open/minimized windows AND session memory and auto-switches browser tabs in <10ms!).\n"
+    "   - NEVER call `open_app('chrome.exe')` when Chrome or that site is already open — use `focus_window` instead!\n"
+    "   - Use `open_app` only for an app not currently open (e.g., `camera`, `mspaint.exe`, `notepad.exe`) or a specific new URL.\n"
+    "4. MINIMUM ROUND-TRIPS:\n"
+    "   - Never call `get_screen_delta` before `focus_window`, `open_app`, or `draw_on_canvas`.\n"
+    "   - Batch consecutive clicks/typing/hotkeys into ONE `act_batch` call.\n"
+    "5. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, OR ILLUSTRATION: ALWAYS use `draw_on_canvas`.\n"
+    "6. For complex reasoning or dense UIs, call `smart_plan(task)` first."
 )
 
 
@@ -96,8 +95,8 @@ class LiveSessionConfig:
     ws_url: str | None = None
     voice_name: str = "Kore"
     thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] = "MINIMAL"
-    proactive_video: bool = True
-    video_fps: float = 1.0
+    proactive_video: bool = False  # Off by default so Gemini never babbles unprompted on screen changes!
+    video_fps: float = 0.5
     system_instruction: str = LIVE_SYSTEM_INSTRUCTION
 
     def resolved_modality(self) -> Literal["TEXT", "AUDIO"]:
@@ -129,6 +128,7 @@ class LiveEvent:
 
 LIVE_TOOL_NAMES: frozenset[str] = frozenset(
     {
+        "focus_window",
         "get_screen_delta",
         "inspect_screen",
         "highlight",
@@ -359,10 +359,19 @@ class GeminiLiveAdapter:
                 "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self.config.voice_name}}
             }
 
+        sys_text = self.config.system_instruction
+        if self.tool_server is not None and hasattr(self.tool_server, "session_context_summary"):
+            try:
+                ctx = self.tool_server.session_context_summary()
+                if ctx:
+                    sys_text = f"{sys_text}\n\n{ctx}"
+            except Exception:
+                pass
+
         setup: dict[str, Any] = {
             "model": model_name,
             "generationConfig": gen_cfg,
-            "systemInstruction": {"parts": [{"text": self.config.system_instruction}]},
+            "systemInstruction": {"parts": [{"text": sys_text}]},
             "tools": [{"functionDeclarations": _gemini_tool_declarations()}],
             "contextWindowCompression": {"slidingWindow": {}},
         }
@@ -397,7 +406,15 @@ class GeminiLiveAdapter:
     async def send_audio_end(self, ws: Any) -> None:
         await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
 
-    async def send_video_frame(self, ws: Any, frame_bgra: np.ndarray, *, grid: bool = True) -> float:
+    async def send_video_frame(
+        self,
+        ws: Any,
+        frame_bgra: np.ndarray,
+        *,
+        grid: bool = True,
+        max_width: int = 1024,
+        quality: int = 65,
+    ) -> float:
         t0 = time.perf_counter()
         if grid:
             h, w = frame_bgra.shape[:2]
@@ -406,12 +423,12 @@ class GeminiLiveAdapter:
                 Rect(0, 0, w, h),
                 grid=True,
                 grid_step=200,
-                max_width=1280,
-                quality=70,
+                max_width=max_width,
+                quality=quality,
             )
             enc_ms = (time.perf_counter() - t0) * 1000.0
         else:
-            jpeg_bytes, enc_ms = encode_frame_jpeg(frame_bgra)
+            jpeg_bytes, enc_ms = encode_frame_jpeg(frame_bgra, max_width=max_width, quality=quality)
             b64 = base64.b64encode(jpeg_bytes).decode("ascii")
         await ws.send(
             json.dumps({"realtimeInput": {"video": {"data": b64, "mimeType": "image/jpeg"}}})
@@ -503,6 +520,8 @@ class GeminiLiveAdapter:
         tc = msg.get("toolCall") or {}
         fn_calls = tc.get("functionCalls") or []
         if fn_calls:
+            # Cut off any accidental pre-tool filler audio immediately so voice never drones ahead of the screen!
+            self.playback.clear()
             responses: list[dict[str, Any]] = []
             for call in fn_calls:
                 call_id = str(call.get("id", ""))
@@ -525,7 +544,7 @@ class GeminiLiveAdapter:
                                     )
                                 )
                             res = json.loads(meta_text)
-                        elif name in ("act_batch", "draw_on_canvas") and isinstance(res, dict):
+                        elif name in ("act_batch", "draw_on_canvas", "focus_window") and isinstance(res, dict):
                             # Push a fresh ~8ms gridded screen frame right after mutating actions so
                             # Gemini immediately sees the updated screen without wasting a round-trip!
                             perc = getattr(self.tool_server, "perception", None)
@@ -534,7 +553,7 @@ class GeminiLiveAdapter:
                                 try:
                                     fr = await asyncio.to_thread(cap.grab, False)
                                     if fr is not None and getattr(fr, "bgra", None) is not None:
-                                        await self.send_video_frame(ws, fr.bgra)
+                                        await self.send_video_frame(ws, fr.bgra, grid=True, max_width=1024, quality=65)
                                 except Exception:
                                     pass
                     except Exception as exc:
@@ -906,7 +925,7 @@ class PersistentLiveSession:
             self._ready.set()
 
     async def _video_pump(self, ws: Any) -> None:
-        interval = max(0.5, 1.0 / max(0.2, float(self.adapter.config.video_fps)))
+        interval = max(1.0, 1.0 / max(0.2, float(self.adapter.config.video_fps)))
         while self._stop_async is not None and not self._stop_async.is_set():
             await asyncio.sleep(interval)
             if self._frame_provider is None or self._in_tool_call or self._pending_tool_followup:
@@ -914,7 +933,12 @@ class PersistentLiveSession:
             try:
                 frame = self._frame_provider()
                 if frame is not None:
-                    await self.adapter.send_video_frame(ws, frame)
+                    # Lightweight ungridded 768px frame for background sync (~6ms, ~22KB) so
+                    # upstream bandwidth stays tiny and inference stays snappy.
+                    if isinstance(self.adapter, GeminiLiveAdapter):
+                        await self.adapter.send_video_frame(ws, frame, grid=False, max_width=768, quality=55)
+                    else:
+                        await self.adapter.send_video_frame(ws, frame)
             except Exception:
                 continue
 
