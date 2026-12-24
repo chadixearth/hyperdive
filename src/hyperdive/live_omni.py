@@ -41,7 +41,7 @@ LIVE_SYSTEM_INSTRUCTION = (
     "   - ALWAYS inspect returned `active_window` and `added` UI elements after actions. "
     "If blocked by ANY ambiguity, multiple profiles/accounts, login/2FA, or dialog prompt, "
     "STOP and ask ONE short question naming the options (e.g., 'Chrome shows Richard, Work, and Guest — which profile?').\n"
-    "   - NEVER claim done if a tool returned `completed: false`, `focused: false`, `pasted: false`, or `error`.\n"
+    "   - NEVER claim done if a tool returned `completed: false`, `focused: false`, `pasted: false`, `still_open`, `blocking_dialog`, or `error` — tell the user what modal/prompt is blocking (e.g. 'Leave site? Leave or Cancel?') and ask how to proceed.\n"
     "3. WINDOW & SESSION CONTINUITY — NEVER OPEN DUPLICATE WINDOWS:\n"
     "   - Whenever the user asks to 'go back to X', 'switch to X', or refers to an earlier app/page/image "
     "(e.g., ChatGPT, Chrome, Camera, Paint, VS Code), **ALWAYS call `focus_window(query='X')` FIRST** "
@@ -564,9 +564,9 @@ class GeminiLiveAdapter:
                                     )
                                 )
                             res = json.loads(meta_text)
-                        elif name in ("act_batch", "draw_on_canvas", "focus_window") and isinstance(res, dict):
+                        elif name in ("act_batch", "draw_on_canvas", "focus_window", "browser_action") and isinstance(res, dict):
                             # Push a fresh ~8ms gridded screen frame right after mutating actions so
-                            # Gemini immediately sees the updated screen without wasting a round-trip!
+                            # Gemini immediately sees the updated screen (and any blocking modal!).
                             perc = getattr(self.tool_server, "perception", None)
                             cap = getattr(perc, "capturer", None)
                             if cap is not None and hasattr(cap, "grab"):

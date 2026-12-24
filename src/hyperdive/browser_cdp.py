@@ -265,20 +265,30 @@ class BrowserCdpClient:
                 "tutor_mode": True,
                 "would_close": [t.to_dict() for t in to_close],
             }
-        closed_titles: list[str] = []
         for tab in to_close:
             try:
                 httpx.get(f"{base}/json/close/{tab.id}", timeout=1.5)
-                closed_titles.append(tab.title)
             except Exception:
                 continue
+        time.sleep(0.08)
         remaining = self.list_tabs()
-        return {
+        remaining_ids = {t.id for t in remaining}
+        closed_titles = [t.title for t in to_close if t.id not in remaining_ids]
+        still_open = [t.title for t in to_close if t.id in remaining_ids]
+        out: dict[str, Any] = {
             "cdp_available": True,
+            "completed": len(still_open) == 0,
             "closed": len(closed_titles),
             "closed_titles": closed_titles,
+            "still_open": still_open,
             "remaining_tabs": [t.to_dict() for t in remaining[:15]],
         }
+        if still_open:
+            out["blocking_dialog"] = {
+                "detected": True,
+                "reason": "tab_refused_to_close_possible_leave_site_modal",
+            }
+        return out
 
     def navigate(
         self,

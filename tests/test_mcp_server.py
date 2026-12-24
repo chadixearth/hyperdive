@@ -379,11 +379,26 @@ def test_browser_action_uia_tabs_close_tabs_navigate_and_self_healing_label_clic
     assert sw["backend"] == "uia" and sw["switched"] is True
     assert ("click", 350, 22, "left", 1) in driver.events
 
-    # 3. close_tabs(keep="Facebook") middle-clicks YouTube THEN Twitch RIGHT-TO-LEFT (keeping Facebook!).
+    # Simulate real browser removing a tab when middle-clicked (proving post-close verification!).
+    orig_click = driver.click
+
+    def _closing_click(x: int, y: int, *, button: Literal["left", "right", "middle"] = "left", clicks: int = 1) -> None:
+        orig_click(x, y, button=button, clicks=clicks)
+        if button == "middle":
+            for i, t in enumerate(list(uia_tabs)):
+                if int(t["cx"]) == x and int(t["cy"]) == y:
+                    uia_tabs.pop(i)
+                    break
+
+    driver.click = _closing_click  # type: ignore[method-assign]
+
+    # 3. close_tabs(keep="Facebook") middle-clicks YouTube THEN Twitch RIGHT-TO-LEFT and verifies both closed!
     driver.events.clear()
     cl = srv.call_tool("browser_action", {"action": "close_tabs", "keep": "Facebook"})
-    assert cl["backend"] == "uia" and cl["closed"] == 2
+    assert cl["backend"] == "uia" and cl["completed"] is True and cl["closed"] == 2
     assert cl["closed_titles"] == ["YouTube", "Twitch"]  # Right-to-left order!
+    assert cl["still_open"] == []
+    assert cl["remaining_tabs"] == ["Facebook"]
     assert driver.events == [
         ("click", 560, 22, "middle", 1),
         ("click", 350, 22, "middle", 1),
@@ -402,3 +417,56 @@ def test_browser_action_uia_tabs_close_tabs_navigate_and_self_healing_label_clic
     )
     assert heal["completed"] is True
     assert ("click", 460, 318, "left", 1) in driver.events
+
+
+def test_close_tabs_detects_leave_site_modal_and_refuses_to_lie() -> None:
+    from hyperdive.browser_cdp import BrowserCdpClient
+
+    perc = _FakePerception()
+    driver = _RecordingDriver()
+    # Tabs NEVER disappear when middle-clicked because Chrome popped a "Leave site?" modal!
+    stuck_tabs = [
+        {"hwnd": 801, "exe": "chrome.exe", "title": "Facebook", "rect": [40, 0, 200, 44], "cx": 140, "cy": 22},
+        {"hwnd": 801, "exe": "chrome.exe", "title": "Twitch", "rect": [250, 0, 200, 44], "cx": 350, "cy": 22},
+        {"hwnd": 801, "exe": "chrome.exe", "title": "YouTube Draft", "rect": [460, 0, 200, 44], "cx": 560, "cy": 22},
+    ]
+
+    def _modal_step(**_kw):
+        win = ActiveWindow("Leave site?", "chrome.exe", Rect(600, 300, 500, 200), hwnd=999)
+        delta = ScreenDelta(
+            epoch=perc.clock.current,
+            ts_ms=1798000000000,
+            screen=(1920, 1080),
+            active_window=win,
+            mode="full",
+            added=[
+                UiNode(1, "Button", "Leave", Rect(880, 440, 80, 34), src="uia"),
+                UiNode(2, "Button", "Cancel", Rect(970, 440, 80, 34), src="uia"),
+            ],
+        )
+        return _FakeStep(delta=delta, frame=_FakeFrame())
+
+    perc.step = _modal_step  # type: ignore[method-assign]
+    srv = HyperDiveMcpServer(
+        perception=perc,  # type: ignore[arg-type]
+        control_mode=ControlMode.CONTROL,
+        driver=driver,
+        enable_hud=False,
+        enable_killswitch=False,
+        get_active_window=lambda: perc.win,
+        list_windows_fn=lambda: [{"hwnd": 801, "exe": "chrome.exe", "title": "YouTube Draft - Google Chrome", "minimized": False, "rect": [0, 0, 1920, 1040]}],
+        focus_hwnd_fn=lambda _h: True,
+        list_tabs_fn=lambda _h, _e: list(stuck_tabs),
+        cdp=BrowserCdpClient(ports=(), negative_cache_s=60.0),
+        memory=ProceduralMemory(":memory:"),
+    )
+
+    res = srv.call_tool("browser_action", {"action": "close_tabs", "keep": "Facebook"})
+    assert res["completed"] is False
+    assert res["closed"] == 0
+    assert res["still_open"] == ["YouTube Draft", "Twitch"]
+    assert res["blocking_dialog"]["detected"] is True
+    assert "Leave" in res["blocking_dialog"]["buttons"]
+    assert "Cancel" in res["blocking_dialog"]["buttons"]
+    # Stopped immediately on the modal instead of blindly clicking Twitch!
+    assert driver.events == [("click", 560, 22, "middle", 1)]

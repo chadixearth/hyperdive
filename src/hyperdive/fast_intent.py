@@ -189,7 +189,20 @@ def try_fast_intent(text: str, tool_srv: Any) -> FastIntentResult | None:
         keep_target = _TRAILING_NOISE_RE.sub("", m_close_except.group(1)).strip(" ,")
         if keep_target:
             cl_res = tool_srv.call_tool("browser_action", {"action": "close_tabs", "keep": keep_target})
-            if cl_res.get("closed", 0) > 0 or cl_res.get("tutor_mode"):
+            if cl_res.get("blocking_dialog"):
+                dlg = cl_res["blocking_dialog"]
+                btns = ", ".join(dlg.get("buttons") or [])
+                label = f"Blocked by dialog ({btns or dlg.get('window_title', 'confirm')}) — {len(cl_res.get('still_open') or [])} tab(s) still open"
+                _notify_hud(tool_srv, label)
+                return FastIntentResult(
+                    handled=True,
+                    intent="close_other_tabs_blocked",
+                    summary=label,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    tool_name="browser_action",
+                    tool_result=cl_res,
+                )
+            if (cl_res.get("completed") and cl_res.get("closed", 0) > 0) or cl_res.get("tutor_mode"):
                 label = f"Closed {cl_res.get('closed', 0)} tab(s), kept {keep_target}"
                 _notify_hud(tool_srv, label)
                 return FastIntentResult(
@@ -207,7 +220,20 @@ def try_fast_intent(text: str, tool_srv: Any) -> FastIntentResult | None:
         tab_q = _TRAILING_NOISE_RE.sub("", m_close_named.group(1)).strip(" ,")
         if tab_q and tab_q.lower() not in ("this", "current", "the", "active"):
             cl_res = tool_srv.call_tool("browser_action", {"action": "close_tabs", "query": tab_q})
-            if cl_res.get("closed", 0) > 0 or cl_res.get("tutor_mode"):
+            if cl_res.get("blocking_dialog"):
+                dlg = cl_res["blocking_dialog"]
+                btns = ", ".join(dlg.get("buttons") or [])
+                label = f"Blocked by dialog ({btns or dlg.get('window_title', 'confirm')}) — '{tab_q}' still open"
+                _notify_hud(tool_srv, label)
+                return FastIntentResult(
+                    handled=True,
+                    intent="close_named_tab_blocked",
+                    summary=label,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    tool_name="browser_action",
+                    tool_result=cl_res,
+                )
+            if (cl_res.get("completed") and cl_res.get("closed", 0) > 0) or cl_res.get("tutor_mode"):
                 label = f"Closed '{tab_q}' tab"
                 _notify_hud(tool_srv, label)
                 return FastIntentResult(

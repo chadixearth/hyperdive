@@ -135,11 +135,23 @@ def test_fast_intent_executes_deterministic_commands_locally_and_escalates_compl
     assert fb["focused"] is True
 
     # 7. Local fast-intent "Close Twitch and the other tabs except Facebook" runs via UIA tabs!
-    srv._list_tabs_for_hwnd = lambda _h, _e: [
+    live_tabs = [
         {"hwnd": 501, "exe": "chrome.exe", "title": "Facebook", "rect": [40, 0, 200, 44], "cx": 140, "cy": 22},
         {"hwnd": 501, "exe": "chrome.exe", "title": "Twitch", "rect": [250, 0, 200, 44], "cx": 350, "cy": 22},
     ]
+    orig_click = driver.click
+
+    def _sim_close_click(x: int, y: int, *, button: Literal["left", "right", "middle"] = "left", clicks: int = 1) -> None:
+        orig_click(x, y, button=button, clicks=clicks)
+        if button == "middle":
+            for i, t in enumerate(list(live_tabs)):
+                if int(t["cx"]) == x and int(t["cy"]) == y:
+                    live_tabs.pop(i)
+                    break
+
+    driver.click = _sim_close_click  # type: ignore[method-assign]
+    srv._list_tabs_for_hwnd = lambda _h, _e: list(live_tabs)
     r_cl = try_fast_intent("Close Twitch and the other tabs except Facebook", srv)
     assert r_cl is not None and r_cl.handled is True
     assert r_cl.intent == "close_other_tabs"
-    assert r_cl.tool_result and r_cl.tool_result["closed"] == 1
+    assert r_cl.tool_result and r_cl.tool_result["closed"] == 1 and r_cl.tool_result["completed"] is True

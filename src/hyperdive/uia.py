@@ -13,6 +13,7 @@ from hyperdive.dpi import (
     enable_per_monitor_dpi_v2,
     get_foreground_window_info,
     get_primary_screen_size,
+    get_window_info,
 )
 from hyperdive.protocol import ActiveWindow, Rect, ScreenDelta, UiNode
 
@@ -561,10 +562,12 @@ class UiaInspector:
         return delta, len(raw_elements), (time.perf_counter() - t0) * 1000.0
 
     def list_browser_tabs(self, hwnd: int, *, exe: str = "") -> list[dict[str, object]]:
-        """Extract all visible browser TabItem elements from a Chrome/Edge/Brave/Firefox HWND in ~20ms (zero CDP)."""
+        """Extract all visible top-strip browser TabItem elements from a Chrome/Edge/Brave/Firefox HWND (~20ms, zero CDP)."""
         if not hwnd or self._uia is None or self._uia_mod is None or self._cache_request is None:
             return []
         screen_w, screen_h = get_primary_screen_size()
+        win_info = get_window_info(int(hwnd))
+        win_top = int(win_info.rect.y) if (win_info is not None and not win_info.rect.is_empty) else 0
         tabs: list[dict[str, object]] = []
         try:
             root = self._uia.ElementFromHandle(int(hwnd))
@@ -588,6 +591,8 @@ class UiaInspector:
             for idx in range(min(total, 60)):
                 el = arr.GetElement(idx)
                 try:
+                    if bool(el.CachedIsOffscreen):
+                        continue
                     name = (el.CachedName or "").strip()
                     if not name:
                         continue
@@ -600,8 +605,10 @@ class UiaInspector:
                     ).clip(screen_w, screen_h)
                     if rect.w < 12 or rect.h < 10:
                         continue
-                    # Browser tab strip always sits near the top of the window (skip in-page ARIA tabs!).
-                    if rect.y > 160:
+                    # Real browser tab strip sits within the top ~72px of the browser window itself
+                    # (works for both maximized AND floating windows, and excludes in-page web role="tab" bars!).
+                    rel_y = rect.y - win_top
+                    if rel_y < -8 or rel_y > 72:
                         continue
                     tabs.append(
                         {
@@ -617,7 +624,11 @@ class UiaInspector:
                     continue
         except Exception:
             pass
-        tabs.sort(key=lambda t: int(t["rect"][0]))  # Left-to-right visual tab order
+        if tabs:
+            # Keep only the top tab-strip band (filters out any secondary tab rows inside web pages).
+            min_y = min(int(t["rect"][1]) for t in tabs)
+            tabs = [t for t in tabs if int(t["rect"][1]) <= min_y + 18]
+            tabs.sort(key=lambda t: int(t["rect"][0]))  # Left-to-right visual tab order
         return tabs
 
     def close(self) -> None:

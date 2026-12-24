@@ -605,6 +605,48 @@ class HyperDiveMcpServer:
                 continue
         return all_tabs
 
+    def _detect_blocking_dialog(self, delta: Any, expected_hwnd: int) -> dict[str, Any] | None:
+        """Detect native browser 'Leave site?' / save-changes / confirmation modals blocking tab close."""
+        modal_btn_words = {
+            "leave",
+            "leave site",
+            "leave page",
+            "stay",
+            "cancel",
+            "don't save",
+            "dont save",
+            "discard",
+            "discard changes",
+            "close anyway",
+            "close all tabs",
+            "save",
+            "ok",
+            "yes",
+            "no",
+        }
+        found_buttons: list[str] = []
+        for node in getattr(delta, "added", []) or []:
+            if node.role in ("Button", "SplitButton"):
+                n_clean = (node.name or "").strip()
+                if n_clean.lower() in modal_btn_words:
+                    found_buttons.append(n_clean)
+        aw = getattr(delta, "active_window", None)
+        aw_title = str(getattr(aw, "title", "") or "")
+        aw_hwnd = int(getattr(aw, "hwnd", 0) or 0)
+        title_low = aw_title.lower()
+        modal_title_hit = any(
+            kw in title_low
+            for kw in ("leave site", "leave page", "confirm", "unsaved", "close", "save changes", "alert")
+        )
+        # Distinct dialog HWND or paired modal buttons (e.g. Leave + Cancel, Save + Don't Save).
+        if modal_title_hit or (expected_hwnd and aw_hwnd and aw_hwnd != expected_hwnd) or len(found_buttons) >= 2:
+            return {
+                "detected": True,
+                "window_title": aw_title,
+                "buttons": found_buttons[:8],
+            }
+        return None
+
     def _find_node_by_label(self, label_text: str, *, roles: tuple[str, ...] | None = None) -> UiNode | None:
         q = label_text.strip().lower()
         if not q:
@@ -852,26 +894,89 @@ class HyperDiveMcpServer:
                     return {"backend": "uia", "closed": 0, "tutor_mode": True, "would_close": [t["title"] for t in to_close]}
                 if not to_close:
                     return {"backend": "uia", "closed": 0, "remaining_tabs": [t["title"] for t in uia_tabs]}
-                # Group by browser HWND and middle-click RIGHT-TO-LEFT so tab x-coords never shift!
+                # Group by browser HWND, middle-click RIGHT-TO-LEFT, and VERIFY EVERY TAB ACTUALLY CLOSED!
+                # Never lie about closing a tab if a 'Leave site?' / confirmation modal blocked it!
                 closed_titles: list[str] = []
+                still_open: list[str] = []
+                blocking_dialog: dict[str, Any] | None = None
+                fresh_delta: dict[str, Any] | None = None
+
                 by_hwnd: dict[int, list[dict[str, Any]]] = {}
                 for t in to_close:
                     by_hwnd.setdefault(int(t["hwnd"]), []).append(t)
+
                 for h_win, group in by_hwnd.items():
                     self._focus_hwnd(h_win)
-                    time.sleep(0.06)
-                    for tab in sorted(group, key=lambda x: int(x["cx"]), reverse=True):
-                        self.executor._driver.click(int(tab["cx"]), int(tab["cy"]), button="middle")
-                        closed_titles.append(str(tab["title"]))
-                        time.sleep(0.04)
+                    time.sleep(0.08)
+                    targets_rtl = sorted(group, key=lambda x: int(x["cx"]), reverse=True)
+                    for idx_t, tab in enumerate(targets_rtl):
+                        pre_tabs = [t for t in self._list_uia_browser_tabs() if int(t["hwnd"]) == h_win]
+                        pre_count = len(pre_tabs)
+                        cx, cy = int(tab["cx"]), int(tab["cy"])
+                        self.executor._driver.click(cx, cy, button="middle")
+                        time.sleep(0.10)
+
+                        after_tabs = [t for t in self._list_uia_browser_tabs() if int(t["hwnd"]) == h_win]
+                        if len(after_tabs) < pre_count:
+                            closed_titles.append(str(tab["title"]))
+                            continue
+
+                        # Tab did NOT close on middle-click — inspect screen for a blocking modal!
+                        step_chk = self.perception.step(force_full=True, update_hud=False)
+                        self._refresh_node_map(step_chk.delta)
+                        dlg = self._detect_blocking_dialog(step_chk.delta, h_win)
+                        if dlg is not None:
+                            blocking_dialog = dlg
+                            fresh_delta = step_chk.delta.to_dict()
+                            still_open.extend(str(rem["title"]) for rem in targets_rtl[idx_t:])
+                            break
+
+                        # No modal yet: retry once cleanly via left-click focus + Ctrl+W!
+                        self.executor._driver.click(cx, cy, button="left")
+                        time.sleep(0.05)
+                        self.executor._driver.hotkey(["ctrl", "w"])
+                        time.sleep(0.12)
+                        after_retry = [t for t in self._list_uia_browser_tabs() if int(t["hwnd"]) == h_win]
+                        if len(after_retry) < pre_count:
+                            closed_titles.append(str(tab["title"]))
+                            continue
+
+                        # Still open after retry (e.g., Ctrl+W popped a 'Leave site?' modal!): stop & report honestly!
+                        step_chk2 = self.perception.step(force_full=True, update_hud=False)
+                        self._refresh_node_map(step_chk2.delta)
+                        blocking_dialog = self._detect_blocking_dialog(step_chk2.delta, h_win) or {
+                            "detected": True,
+                            "window_title": step_chk2.delta.active_window.title,
+                            "reason": "tab_remained_open_after_close_attempt",
+                        }
+                        fresh_delta = step_chk2.delta.to_dict()
+                        still_open.extend(str(rem["title"]) for rem in targets_rtl[idx_t:])
+                        break
+                    if blocking_dialog is not None:
+                        break
+
                 remaining = [t["title"] for t in self._list_uia_browser_tabs()]
-                self._record_session_event("browser_action", f"closed {len(closed_titles)} UIA tab(s): {', '.join(closed_titles[:4])}")
-                return {
+                completed_ok = len(still_open) == 0 and blocking_dialog is None
+                self._record_session_event(
+                    "browser_action",
+                    (
+                        f"closed {len(closed_titles)} UIA tab(s)"
+                        + (f" (blocked on {still_open[:3]}: {blocking_dialog})" if not completed_ok else "")
+                    ),
+                )
+                out_cl: dict[str, Any] = {
                     "backend": "uia",
+                    "completed": completed_ok,
                     "closed": len(closed_titles),
                     "closed_titles": closed_titles,
+                    "still_open": still_open,
                     "remaining_tabs": remaining,
                 }
+                if blocking_dialog is not None:
+                    out_cl["blocking_dialog"] = blocking_dialog
+                if fresh_delta is not None:
+                    out_cl["delta"] = fresh_delta
+                return out_cl
 
             if action == "navigate":
                 url_str = str(args.get("url", "")).strip()
