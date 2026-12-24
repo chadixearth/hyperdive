@@ -6,6 +6,8 @@ import pytest
 
 from hyperdive.input_os import (
     KEYEVENTF_KEYUP,
+    MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_WHEEL,
     Win32InputDriver,
     normalize_virtual_coords,
     resolve_vk,
@@ -29,8 +31,38 @@ def test_resolve_vk_supports_common_keys_and_rejects_unknown() -> None:
     assert resolve_vk("a") == ord("A")
     assert resolve_vk("7") == ord("7")
     assert resolve_vk("f5") == 0x74
+    assert resolve_vk("page_down") == 0x22
+    assert resolve_vk("arrow_down") == 0x28
+    assert resolve_vk("volume_up") == 0xAF
+    assert resolve_vk("volume_down") == 0xAE
+    assert resolve_vk("volume_mute") == 0xAD
+    assert resolve_vk("media_play_pause") == 0xB3
+    assert resolve_vk("printscreen") == 0x2C
+    assert resolve_vk("plus") == 0xBB
+    assert resolve_vk(" ") == 0x20
     with pytest.raises(ValueError):
         resolve_vk("nonexistent_key_xyz")
+
+
+def test_scroll_emits_individual_wheel_ticks_and_clamps_pixel_deltas() -> None:
+    driver = Win32InputDriver()
+    sent: list[tuple[int, int]] = []
+
+    def fake_send(items) -> None:
+        for item in items:
+            sent.append((int(item.u.mi.dwFlags), int(item.u.mi.mouseData)))
+
+    driver._send = fake_send  # type: ignore[method-assign]
+    # Pixel-scaled -500 must be converted to 5 individual -120 ticks (never overflow int16!).
+    driver.scroll(-500, x=960, y=540)
+    wheel_ticks = [d for fl, d in sent if fl == MOUSEEVENTF_WHEEL]
+    assert len(wheel_ticks) == 5
+    assert all(d == ((-120) & 0xFFFFFFFF) for d in wheel_ticks)
+
+    sent.clear()
+    driver.scroll(3, horizontal=True)
+    h_ticks = [d for fl, d in sent if fl == MOUSEEVENTF_HWHEEL]
+    assert h_ticks == [120, 120, 120]
 
 
 def test_hotkey_releases_modifiers_in_reverse_order() -> None:

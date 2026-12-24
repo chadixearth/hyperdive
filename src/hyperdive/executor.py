@@ -323,6 +323,7 @@ class SpeculativeExecutor:
                     detail = self._execute_step(
                         step,
                         target_node=target_node,
+                        active_window=live_win,
                         batch=batch,
                         wait_for_change_fn=wait_for_change_fn,
                         skip_highlight_sleep=skip_highlight_sleep,
@@ -410,6 +411,7 @@ class SpeculativeExecutor:
         step: ActionStep,
         *,
         target_node: UiNode | None,
+        active_window: ActiveWindow,
         batch: ActionBatch,
         wait_for_change_fn: Callable[[], bool] | None,
         skip_highlight_sleep: bool,
@@ -453,11 +455,28 @@ class SpeculativeExecutor:
             return f"hotkey({'+'.join(step.keys)})"
 
         if step.op == ActionOp.SCROLL:
-            xy = None
+            xy: tuple[int, int] | None = None
             if target_node is not None or (step.x is not None and step.y is not None):
                 xy = self._resolve_xy(step, target_node)
-            self._driver.scroll(step.delta, x=xy[0] if xy else None, y=xy[1] if xy else None)
-            return f"scroll({step.delta})"
+            elif not active_window.rect.is_empty:
+                # Always hover the center of the active window before wheel scrolling so Windows
+                # sends MOUSEEVENTF_WHEEL to the active app (NOT the taskbar/terminal under the mouse!).
+                xy = (
+                    active_window.rect.x + active_window.rect.w // 2,
+                    active_window.rect.y + active_window.rect.h // 2,
+                )
+            horiz = step.direction in ("left", "right")
+            try:
+                self._driver.scroll(
+                    step.delta,
+                    x=xy[0] if xy else None,
+                    y=xy[1] if xy else None,
+                    horizontal=horiz,
+                )
+            except TypeError:
+                # Compatibility with simplified mock drivers whose scroll() omits `horizontal`.
+                self._driver.scroll(step.delta, x=xy[0] if xy else None, y=xy[1] if xy else None)
+            return f"scroll({step.direction or ('down' if step.delta < 0 else 'up')},{step.delta})"
 
         if step.op == ActionOp.CLIPBOARD_SET:
             self._driver.clipboard_set(step.text)

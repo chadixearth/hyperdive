@@ -8,6 +8,8 @@ import time
 
 from hyperdive.protocol import (
     AbortReason,
+    ActionOp,
+    ActionStep,
     ActiveWindow,
     EpochClock,
     Rect,
@@ -111,3 +113,29 @@ def test_epoch_clock_monotonic_and_wakes_waiter_fast() -> None:
     assert len(woken_ns) == 1
     wake_ms = (woken_ns[0] - evt.triggered_perf_ns) / 1_000_000.0
     assert wake_ms < 20.0
+
+
+def test_action_step_normalizes_scroll_direction_keys_and_llm_synonyms() -> None:
+    s1 = ActionStep.from_dict({"op": "scroll", "direction": "down", "amount": 8})
+    assert s1.op == ActionOp.SCROLL and s1.delta == -8 and s1.direction == "down"
+
+    s2 = ActionStep.from_dict({"op": "scroll_up", "amount": 4})
+    assert s2.op == ActionOp.SCROLL and s2.delta == 4 and s2.direction == "up"
+
+    s3 = ActionStep.from_dict({"op": "scroll", "delta": -600})
+    assert s3.op == ActionOp.SCROLL and s3.delta == -6
+
+    s4 = ActionStep.from_dict({"op": "press", "key": "PageDown"})
+    assert s4.op == ActionOp.HOTKEY and s4.keys == ("pagedown",)
+
+    s5 = ActionStep.from_dict({"op": "hotkey", "keys": "ctrl+shift+t"})
+    assert s5.op == ActionOp.HOTKEY and s5.keys == ("ctrl", "shift", "t")
+
+    s6 = ActionStep.from_dict({"op": "write", "value": "hello"})
+    assert s6.op == ActionOp.TYPE and s6.text == "hello"
+
+    s7 = ActionStep.from_dict({"op": "click", "target": "Subscribe"})
+    assert s7.op == ActionOp.CLICK and s7.label == "Subscribe"
+
+    s8 = ActionStep.from_dict({"op": "open", "url": "https://youtube.com"})
+    assert s8.op == ActionOp.OPEN_APP and s8.app == "https://youtube.com"

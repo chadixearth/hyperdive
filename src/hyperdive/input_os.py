@@ -25,6 +25,7 @@ MOUSEEVENTF_RIGHTUP: Final[int] = 0x0010
 MOUSEEVENTF_MIDDLEDOWN: Final[int] = 0x0020
 MOUSEEVENTF_MIDDLEUP: Final[int] = 0x0040
 MOUSEEVENTF_WHEEL: Final[int] = 0x0800
+MOUSEEVENTF_HWHEEL: Final[int] = 0x01000
 MOUSEEVENTF_VIRTUALDESK: Final[int] = 0x4000
 MOUSEEVENTF_ABSOLUTE: Final[int] = 0x8000
 
@@ -38,33 +39,71 @@ SW_SHOWNORMAL: Final[int] = 1
 
 VK_MAP: dict[str, int] = {
     "backspace": 0x08,
+    "back_space": 0x08,
+    "bs": 0x08,
     "tab": 0x09,
     "enter": 0x0D,
     "return": 0x0D,
     "shift": 0x10,
+    "lshift": 0xA0,
+    "rshift": 0xA1,
+    "shift_l": 0xA0,
+    "shift_r": 0xA1,
     "ctrl": 0x11,
     "control": 0x11,
+    "lctrl": 0xA2,
+    "rctrl": 0xA3,
+    "ctrl_l": 0xA2,
+    "ctrl_r": 0xA3,
     "alt": 0x12,
     "menu": 0x12,
+    "lalt": 0xA4,
+    "ralt": 0xA5,
+    "alt_l": 0xA4,
+    "alt_r": 0xA5,
     "pause": 0x13,
     "capslock": 0x14,
+    "caps_lock": 0x14,
     "esc": 0x1B,
     "escape": 0x1B,
     "space": 0x20,
+    "spacebar": 0x20,
     "pageup": 0x21,
+    "page_up": 0x21,
+    "pgup": 0x21,
     "pagedown": 0x22,
+    "page_down": 0x22,
+    "pgdn": 0x22,
     "end": 0x23,
     "home": 0x24,
     "left": 0x25,
+    "arrowleft": 0x25,
+    "arrow_left": 0x25,
     "up": 0x26,
+    "arrowup": 0x26,
+    "arrow_up": 0x26,
     "right": 0x27,
+    "arrowright": 0x27,
+    "arrow_right": 0x27,
     "down": 0x28,
+    "arrowdown": 0x28,
+    "arrow_down": 0x28,
+    "printscreen": 0x2C,
+    "print_screen": 0x2C,
+    "prtsc": 0x2C,
+    "snapshot": 0x2C,
     "insert": 0x2D,
+    "ins": 0x2D,
     "delete": 0x2E,
     "del": 0x2E,
     "win": 0x5B,
     "lwin": 0x5B,
     "rwin": 0x5C,
+    "windows": 0x5B,
+    "super": 0x5B,
+    "meta": 0x5B,
+    "cmd": 0x5B,
+    "command": 0x5B,
     "f1": 0x70,
     "f2": 0x71,
     "f3": 0x72,
@@ -77,14 +116,61 @@ VK_MAP: dict[str, int] = {
     "f10": 0x79,
     "f11": 0x7A,
     "f12": 0x7B,
+    # System media & volume keys
+    "volume_mute": 0xAD,
+    "volumemute": 0xAD,
+    "mute": 0xAD,
+    "volume_down": 0xAE,
+    "volumedown": 0xAE,
+    "voldown": 0xAE,
+    "volume_up": 0xAF,
+    "volumeup": 0xAF,
+    "volup": 0xAF,
+    "media_next": 0xB0,
+    "next_track": 0xB0,
+    "media_prev": 0xB1,
+    "prev_track": 0xB1,
+    "media_stop": 0xB2,
+    "media_play_pause": 0xB3,
+    "play_pause": 0xB3,
+    "playpause": 0xB3,
+    # Common OEM punctuation keys (zoom +/-, browser shortcuts, etc.)
+    "semicolon": 0xBA,
+    ";": 0xBA,
+    "plus": 0xBB,
+    "equal": 0xBB,
+    "equals": 0xBB,
+    "=": 0xBB,
+    "+": 0xBB,
+    "comma": 0xBC,
+    ",": 0xBC,
+    "minus": 0xBD,
+    "-": 0xBD,
+    "period": 0xBE,
+    ".": 0xBE,
+    "slash": 0xBF,
+    "/": 0xBF,
+    "backtick": 0xC0,
+    "`": 0xC0,
+    "bracketleft": 0xDB,
+    "[": 0xDB,
+    "backslash": 0xDC,
+    "\\": 0xDC,
+    "bracketright": 0xDD,
+    "]": 0xDD,
 }
 
 
 def resolve_vk(key: str) -> int:
-    """Resolve a human key name ('ctrl', 'enter', 'a', '5', 'f5') to a Win32 Virtual-Key code."""
-    k = key.strip().lower()
+    """Resolve a human key name ('ctrl', 'enter', 'page_down', 'volume_up', 'a', '5', 'f5') to Win32 VK."""
+    if key == " ":
+        return 0x20
+    k = key.strip().lower().replace("-", "_") if len(key.strip()) > 1 else key.strip().lower()
     if k in VK_MAP:
         return VK_MAP[k]
+    k_compact = k.replace("_", "").replace(" ", "")
+    if k_compact in VK_MAP:
+        return VK_MAP[k_compact]
     if len(k) == 1:
         ch = k.upper()
         code = ord(ch)
@@ -351,15 +437,35 @@ class Win32InputDriver:
                 release_events = [self._make_key(vk, 0, KEYEVENTF_KEYUP) for vk in reversed(pressed)]
                 self._send(release_events)
 
-    def scroll(self, delta: int, *, x: int | None = None, y: int | None = None) -> None:
-        events: list[_INPUT] = []
+    def scroll(
+        self,
+        delta: int,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        horizontal: bool = False,
+    ) -> None:
         if x is not None and y is not None:
             nx, ny = self._abs_coords(x, y)
-            events.append(
-                self._make_mouse(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+            self._send(
+                [self._make_mouse(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]
             )
-        events.append(self._make_mouse(0, 0, MOUSEEVENTF_WHEEL, data=delta * 120))
-        self._send(events)
+            time.sleep(0.008)
+        notches = int(delta)
+        if notches == 0:
+            notches = -5  # Sensible default: scroll down if delta omitted
+        # Guard against pixel-scaled deltas (e.g. -500) overflowing Win32 signed 16-bit wheel delta!
+        if abs(notches) >= 60:
+            notches = max(-20, min(20, int(round(notches / 100.0)) or (-1 if notches < 0 else 1)))
+        notches = max(-25, min(25, notches))
+        step_sign = 120 if notches > 0 else -120
+        wheel_flag = MOUSEEVENTF_HWHEEL if horizontal else MOUSEEVENTF_WHEEL
+        count = abs(notches)
+        # Emit smooth individual 120-unit wheel ticks so Chrome/Electron/modern apps register every tick!
+        for i in range(count):
+            self._send([self._make_mouse(0, 0, wheel_flag, data=step_sign)])
+            if i + 1 < count and count <= 15:
+                time.sleep(0.006)
 
     def clipboard_set(self, text: str) -> None:
         data = (text + "\0").encode("utf-16-le")

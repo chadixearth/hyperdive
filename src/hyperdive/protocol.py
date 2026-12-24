@@ -212,6 +212,7 @@ class ActionStep:
     text: str = ""
     keys: tuple[str, ...] = ()
     delta: int = 0
+    direction: str = ""
     label: str = ""
     ms: int = 0
     timeout_ms: int = 400
@@ -219,10 +220,51 @@ class ActionStep:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ActionStep:
-        op_raw = str(data.get("op", "")).strip().lower()
-        op = ActionOp(op_raw)
-        raw_keys = data.get("keys") or []
-        keys = tuple(str(k).strip().lower() for k in raw_keys if str(k).strip())
+        op_raw = str(data.get("op", "")).strip().lower().replace("-", "_")
+        inferred_dir = ""
+        _OP_SYNONYMS: dict[str, tuple[ActionOp, str]] = {
+            "press": (ActionOp.HOTKEY, ""),
+            "key": (ActionOp.HOTKEY, ""),
+            "keypress": (ActionOp.HOTKEY, ""),
+            "press_key": (ActionOp.HOTKEY, ""),
+            "key_press": (ActionOp.HOTKEY, ""),
+            "shortcut": (ActionOp.HOTKEY, ""),
+            "scroll_down": (ActionOp.SCROLL, "down"),
+            "scrolldown": (ActionOp.SCROLL, "down"),
+            "scroll_up": (ActionOp.SCROLL, "up"),
+            "scrollup": (ActionOp.SCROLL, "up"),
+            "scroll_left": (ActionOp.SCROLL, "left"),
+            "scroll_right": (ActionOp.SCROLL, "right"),
+            "wait": (ActionOp.WAIT_UI_CHANGE, ""),
+            "sleep": (ActionOp.WAIT_UI_CHANGE, ""),
+            "write": (ActionOp.TYPE, ""),
+            "input": (ActionOp.TYPE, ""),
+            "enter_text": (ActionOp.TYPE, ""),
+            "type_text": (ActionOp.TYPE, ""),
+            "launch": (ActionOp.OPEN_APP, ""),
+            "open": (ActionOp.OPEN_APP, ""),
+            "start": (ActionOp.OPEN_APP, ""),
+            "left_click": (ActionOp.CLICK, ""),
+            "tap": (ActionOp.CLICK, ""),
+            "copy": (ActionOp.CLIPBOARD_SET, ""),
+        }
+        if op_raw in _OP_SYNONYMS:
+            op, inferred_dir = _OP_SYNONYMS[op_raw]
+        else:
+            op = ActionOp(op_raw)
+
+        # Normalize keys: accept list ['ctrl','w'], combo string 'ctrl+w', or singular 'key': 'PageDown'.
+        raw_keys = data.get("keys")
+        if not raw_keys and data.get("key"):
+            raw_keys = data.get("key")
+        if isinstance(raw_keys, str):
+            parts = [p.strip().lower() for p in re.split(r"[+]", raw_keys) if p.strip()]
+            keys = tuple(parts)
+        elif isinstance(raw_keys, (list, tuple)):
+            keys = tuple(str(k).strip().lower() for k in raw_keys if str(k).strip())
+        else:
+            keys = ()
+
         btn = str(data.get("button", "left")).strip().lower()
         if btn not in ("left", "right", "middle"):
             btn = "left"
@@ -269,6 +311,33 @@ class ActionStep:
                 x1, y1 = int(round(cx - w / 2)), int(round(cy - h / 2))
                 x2, y2 = int(round(cx + w / 2)), int(round(cy + h / 2))
                 pts = [(x1, y1), (x2, y1), (x2, y2), (x1, y2), (x1, y1)]
+
+        # Normalize scroll direction / amount / delta cleanly (never leave delta=0 on scroll!).
+        direction = (str(data.get("direction", "")).strip().lower() or inferred_dir)
+        raw_delta = data.get("delta", data.get("dy"))
+        raw_amount = data.get("amount", data.get("steps", data.get("clicks")))
+        delta_val = int(round(float(raw_delta))) if raw_delta is not None else 0
+        if op == ActionOp.SCROLL:
+            mag = abs(int(round(float(raw_amount)))) if raw_amount is not None else (abs(delta_val) if delta_val != 0 else 6)
+            if mag >= 60:
+                mag = max(1, min(20, int(round(mag / 100.0))))
+            if direction in ("down", "bottom"):
+                delta_val = -mag
+            elif direction in ("up", "top"):
+                delta_val = mag
+            elif direction == "left":
+                delta_val = -mag
+            elif direction == "right":
+                delta_val = mag
+            elif delta_val == 0:
+                delta_val = -mag  # Default scroll down if neither delta nor direction specified
+            elif abs(delta_val) >= 60:
+                delta_val = max(-20, min(20, int(round(delta_val / 100.0)) or (-1 if delta_val < 0 else 1)))
+
+        text_val = str(data.get("text", data.get("value", "")))
+        label_val = str(data.get("label", data.get("name", data.get("target", ""))))
+        app_val = str(data.get("app", data.get("url", data.get("target", "")))).strip() if op == ActionOp.OPEN_APP else str(data.get("app", "")).strip()
+
         return cls(
             op=op,
             id=int(data["id"]) if data.get("id") is not None else None,
@@ -276,13 +345,14 @@ class ActionStep:
             y=int(round(float(data["y"]))) if data.get("y") is not None else None,
             points=tuple(pts),
             button=btn,  # type: ignore[arg-type]
-            text=str(data.get("text", "")),
+            text=text_val,
             keys=keys,
-            delta=int(data.get("delta", 0)),
-            label=str(data.get("label", "")),
+            delta=delta_val,
+            direction=direction,
+            label=label_val,
             ms=max(0, min(5000, int(data.get("ms", 0)))),
             timeout_ms=max(50, min(10_000, int(data.get("timeout_ms", 400)))),
-            app=str(data.get("app", "")).strip(),
+            app=app_val,
         )
 
 

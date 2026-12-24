@@ -418,6 +418,22 @@ def test_browser_action_uia_tabs_close_tabs_navigate_and_self_healing_label_clic
     assert heal["completed"] is True
     assert ("click", 460, 318, "left", 1) in driver.events
 
+    # 6. browser_action scroll/top/back work reliably and target active window center!
+    scroll_calls: list[tuple] = []
+    driver.scroll = lambda d, x=None, y=None, **_kw: scroll_calls.append((d, x, y))  # type: ignore[method-assign]
+    sc_down = srv.call_tool("browser_action", {"action": "scroll", "direction": "down", "amount": 8})
+    assert sc_down["scrolled"] is True
+    assert scroll_calls == [(-8, 960, 520)]  # Centered on 1920x1040 active window!
+
+    driver.events.clear()
+    sc_top = srv.call_tool("browser_action", {"action": "scroll", "direction": "top"})
+    assert sc_top["scrolled"] is True
+    assert ("hotkey", ("ctrl", "home")) in driver.events
+
+    bk = srv.call_tool("browser_action", {"action": "back"})
+    assert bk["completed"] is True
+    assert ("hotkey", ("alt", "left")) in driver.events
+
 
 def test_close_tabs_detects_leave_site_modal_and_refuses_to_lie() -> None:
     from hyperdive.browser_cdp import BrowserCdpClient

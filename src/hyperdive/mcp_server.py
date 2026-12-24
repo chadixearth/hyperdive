@@ -368,19 +368,35 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Universal Chrome/Edge/Brave multi-tab & web tool (uses CDP when open, or automatic native Windows UIA "
             "TabItem/element fallback so it ALWAYS works on normal Chrome without special flags!). "
             "Supports action='list_tabs' | 'switch_tab' (query) | 'close_tabs' (query to close OR keep to close all OTHER tabs!) "
-            "| 'navigate' (url) | 'read_page' | 'click' (text) | 'fill' (query, value, press_enter)."
+            "| 'navigate' (url) | 'scroll' (direction='down'|'up'|'left'|'right'|'top'|'bottom', amount=6) "
+            "| 'back' | 'forward' | 'refresh' | 'new_tab' | 'read_page' | 'click' (text) | 'fill' (query, value, press_enter)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list_tabs", "switch_tab", "close_tabs", "navigate", "read_page", "click", "fill"],
+                    "enum": [
+                        "list_tabs",
+                        "switch_tab",
+                        "close_tabs",
+                        "navigate",
+                        "scroll",
+                        "back",
+                        "forward",
+                        "refresh",
+                        "new_tab",
+                        "read_page",
+                        "click",
+                        "fill",
+                    ],
                     "description": "Browser operation to run.",
                 },
                 "query": {"type": "string", "default": "", "description": "Tab title/URL to switch/close, or input field label."},
                 "keep": {"type": "string", "default": "", "description": "For action='close_tabs': keep tabs matching this text and close all OTHER tabs."},
-                "url": {"type": "string", "default": "", "description": "Target URL for action='navigate'."},
+                "url": {"type": "string", "default": "", "description": "Target URL for action='navigate' or 'new_tab'."},
+                "direction": {"type": "string", "default": "down", "description": "For action='scroll': down | up | left | right | top | bottom."},
+                "amount": {"type": "integer", "default": 6, "description": "For action='scroll': scroll notches (default 6; 10-15 for a big scroll)."},
                 "text": {"type": "string", "default": "", "description": "Visible button/link text for action='click'."},
                 "value": {"type": "string", "default": "", "description": "Text to type for action='fill'."},
                 "selector": {"type": "string", "default": "", "description": "Optional CSS selector for click/fill."},
@@ -1004,6 +1020,37 @@ class HyperDiveMcpServer:
                     },
                 )
                 return {"backend": "open_app", "navigated": bool(act_res.get("completed")), "url": norm_url, **act_res}
+
+            if action == "scroll":
+                direction = str(args.get("direction", "down")).strip().lower() or "down"
+                amount = max(1, min(25, int(args.get("amount", 6) or 6)))
+                if direction == "top":
+                    act = {"op": "hotkey", "keys": ["ctrl", "home"]}
+                elif direction == "bottom":
+                    act = {"op": "hotkey", "keys": ["ctrl", "end"]}
+                else:
+                    act = {"op": "scroll", "direction": direction, "amount": amount}
+                act_res = self.call_tool(
+                    "act_batch",
+                    {"epoch": self.perception.clock.current, "speech": f"Scroll {direction}", "actions": [act]},
+                )
+                return {"backend": "win32", "scrolled": bool(act_res.get("completed")), "direction": direction, "amount": amount, **act_res}
+
+            if action in ("back", "forward", "refresh", "new_tab"):
+                url_str = str(args.get("url", "")).strip()
+                if action == "new_tab" and url_str:
+                    return self.call_tool("browser_action", {"action": "navigate", "url": url_str, "new_tab": True})
+                key_map = {
+                    "back": ["alt", "left"],
+                    "forward": ["alt", "right"],
+                    "refresh": ["f5"],
+                    "new_tab": ["ctrl", "t"],
+                }
+                act_res = self.call_tool(
+                    "act_batch",
+                    {"epoch": self.perception.clock.current, "speech": f"Browser {action}", "actions": [{"op": "hotkey", "keys": key_map[action]}]},
+                )
+                return {"backend": "win32", "action": action, **act_res}
 
             if action == "read_page":
                 if self.cdp.available():

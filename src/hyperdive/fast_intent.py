@@ -102,17 +102,40 @@ _EXACT_HOTKEYS: dict[str, tuple[str, list[str], str]] = {
     "minimize window": ("minimize", ["win", "down"], "Minimized window"),
     "maximize": ("maximize", ["win", "up"], "Maximized window"),
     "maximize window": ("maximize", ["win", "up"], "Maximized window"),
+    "volume up": ("volume_up", ["volume_up"], "Volume up"),
+    "turn up volume": ("volume_up", ["volume_up"], "Volume up"),
+    "turn up the volume": ("volume_up", ["volume_up"], "Volume up"),
+    "louder": ("volume_up", ["volume_up"], "Volume up"),
+    "volume down": ("volume_down", ["volume_down"], "Volume down"),
+    "turn down volume": ("volume_down", ["volume_down"], "Volume down"),
+    "turn down the volume": ("volume_down", ["volume_down"], "Volume down"),
+    "quieter": ("volume_down", ["volume_down"], "Volume down"),
+    "mute": ("volume_mute", ["volume_mute"], "Toggled mute"),
+    "unmute": ("volume_mute", ["volume_mute"], "Toggled mute"),
+    "next song": ("media_next", ["media_next"], "Next track"),
+    "next track": ("media_next", ["media_next"], "Next track"),
+    "previous song": ("media_prev", ["media_prev"], "Previous track"),
+    "previous track": ("media_prev", ["media_prev"], "Previous track"),
+    "scroll to top": ("scroll_top", ["ctrl", "home"], "Scrolled to top"),
+    "top of page": ("scroll_top", ["ctrl", "home"], "Scrolled to top"),
+    "scroll to bottom": ("scroll_bottom", ["ctrl", "end"], "Scrolled to bottom"),
+    "bottom of page": ("scroll_bottom", ["ctrl", "end"], "Scrolled to bottom"),
+    "zoom in": ("zoom_in", ["ctrl", "plus"], "Zoomed in"),
+    "zoom out": ("zoom_out", ["ctrl", "minus"], "Zoomed out"),
+    "reset zoom": ("zoom_reset", ["ctrl", "0"], "Reset zoom"),
 }
 
-_SCROLL_COMMANDS: dict[str, tuple[int, str]] = {
-    "scroll down": (-5, "Scrolled down"),
-    "scroll down a bit": (-3, "Scrolled down"),
-    "scroll down more": (-9, "Scrolled down further"),
-    "scroll down fast": (-12, "Scrolled down fast"),
-    "scroll up": (5, "Scrolled up"),
-    "scroll up a bit": (3, "Scrolled up"),
-    "scroll up more": (9, "Scrolled up further"),
-    "scroll up fast": (12, "Scrolled up fast"),
+_SCROLL_COMMANDS: dict[str, tuple[str, int, str]] = {
+    "scroll down": ("down", 6, "Scrolled down"),
+    "scroll down a bit": ("down", 3, "Scrolled down"),
+    "scroll down more": ("down", 10, "Scrolled down further"),
+    "scroll down fast": ("down", 14, "Scrolled down fast"),
+    "scroll up": ("up", 6, "Scrolled up"),
+    "scroll up a bit": ("up", 3, "Scrolled up"),
+    "scroll up more": ("up", 10, "Scrolled up further"),
+    "scroll up fast": ("up", 14, "Scrolled up fast"),
+    "scroll left": ("left", 6, "Scrolled left"),
+    "scroll right": ("right", 6, "Scrolled right"),
 }
 
 
@@ -274,13 +297,13 @@ def try_fast_intent(text: str, tool_srv: Any) -> FastIntentResult | None:
 
     # 4. Instant scroll reflexes.
     if clean_low in _SCROLL_COMMANDS:
-        delta, label = _SCROLL_COMMANDS[clean_low]
+        direction, amount, label = _SCROLL_COMMANDS[clean_low]
         res = tool_srv.call_tool(
             "act_batch",
             {
                 "epoch": tool_srv.perception.clock.current,
                 "speech": label,
-                "actions": [{"op": "scroll", "delta": delta}],
+                "actions": [{"op": "scroll", "direction": direction, "amount": amount}],
             },
         )
         _notify_hud(tool_srv, label)

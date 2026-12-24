@@ -107,7 +107,11 @@ def test_fast_intent_executes_deterministic_commands_locally_and_escalates_compl
     # 4. Hotkeys & scroll execute locally with 0 LLM round-trips.
     r_scroll = try_fast_intent("scroll down", srv)
     assert r_scroll is not None and r_scroll.intent == "scroll"
-    assert ("scroll", -5) in driver.events
+    assert ("scroll", -6) in driver.events
+
+    r_vol = try_fast_intent("turn up the volume", srv)
+    assert r_vol is not None and r_vol.intent == "volume_up"
+    assert ("hotkey", ("volume_up",)) in driver.events
 
     r_tab = try_fast_intent("close tab", srv)
     assert r_tab is not None and r_tab.intent == "close_tab"

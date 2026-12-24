@@ -48,10 +48,12 @@ LIVE_SYSTEM_INSTRUCTION = (
     "(or `browser_action(action='switch_tab', query='X')` when Chrome CDP is open — checks exact URL + title across all windows in <10ms!).\n"
     "   - NEVER call `open_app('chrome.exe')` when Chrome or that site is already open — use `focus_window` / `browser_action` instead!\n"
     "   - Use `open_app` only for an app not currently open (e.g., `camera`, `mspaint.exe`, `notepad.exe`) or a specific new URL.\n"
-    "4. MINIMUM ROUND-TRIPS:\n"
-    "   - Never call `get_screen_delta` before `focus_window`, `browser_action`, `open_app`, or `draw_on_canvas`.\n"
-    "   - `browser_action` works on ALL Chrome/Edge windows (even without CDP!): use `browser_action(action='navigate', url='https://www.youtube.com/results?search_query=...')` for 1-step web searches, `browser_action(action='switch_tab', query='...')` to jump tabs, and `browser_action(action='close_tabs', keep='Facebook')` or `query='Twitch'` to close tabs cleanly!\n"
-    "   - For `act_batch` clicks, pass `id`, `[x, y]`, OR `label` (visible button/link text — HyperDive auto-finds it!). Batch consecutive clicks/typing/hotkeys into ONE `act_batch` call.\n"
+    "4. COMPLETE CAPABILITIES MAP (YOU CAN DO ALL OF THESE — NEVER SAY YOU CAN'T!):\n"
+    "   - SCROLL ANY WINDOW/PAGE: `act_batch(actions=[{\"op\":\"scroll\",\"direction\":\"down\",\"amount\":6}])` (direction='down'|'up'|'left'|'right', automatically hovers the active window center!) OR `browser_action(action='scroll', direction='down'|'up'|'top'|'bottom', amount=6)`. Use amount=10-15 for a big scroll.\n"
+    "   - BROWSER & TABS (works on ALL Chrome/Edge windows even without CDP!): `browser_action` supports `list_tabs`, `switch_tab(query)`, `close_tabs(query or keep)`, `navigate(url)`, `scroll`, `back`, `forward`, `refresh`, `new_tab`, `read_page`, `click(text)`, `fill(query, value, press_enter)`.\n"
+    "   - CLICKING & TYPING: `act_batch` supports `click`/`double_click`/`right_click` (pass `id`, `[x, y]`, OR `label` visible text — auto-resolved!), `type(text)`, `drag(points or shape)`, `clipboard_set(text)`, `open_app(app or URL)`.\n"
+    "   - HOTKEYS, MEDIA & SYSTEM: `act_batch(actions=[{\"op\":\"hotkey\",\"keys\":[...]}])` supports ALL keys: `ctrl`, `alt`, `shift`, `win`, `enter`, `escape`, `tab`, `space`, `pagedown`, `pageup`, `home`, `end`, `up`/`down`/`left`/`right`, `f1`-`f12`, `volume_up`, `volume_down`, `volume_mute`, `media_play_pause`, `media_next`, `media_prev`, `printscreen`, `plus`, `minus`.\n"
+    "   - MINIMUM ROUND-TRIPS: Never call `get_screen_delta` before `focus_window`, `browser_action`, `open_app`, `scroll`, `hotkey`, or `draw_on_canvas`. Batch consecutive actions into ONE `act_batch` call.\n"
     "5. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, OR ILLUSTRATION: ALWAYS use `draw_on_canvas`.\n"
     "6. For complex reasoning or dense UIs, call `smart_plan(task)` first.\n"
     "7. LANGUAGE & NOISE GUARD (STRICT): ALWAYS understand, transcribe, and speak ONLY in English (en-US) unless the user "
@@ -209,10 +211,25 @@ def _gemini_tool_declarations() -> list[dict[str, Any]]:
             "h": {"type": "INTEGER", "description": "Height in pixels for shape='rect'."},
             "button": {"type": "STRING", "description": "left | right | middle"},
             "text": {"type": "STRING", "description": "Text to type or copy."},
-            "keys": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Hotkey combo, e.g. ['ctrl','s']."},
-            "app": {"type": "STRING", "description": "App executable or URL for op='open_app', e.g. 'mspaint.exe'."},
+            "keys": {
+                "type": "ARRAY",
+                "items": {"type": "STRING"},
+                "description": "Key or combo array, e.g. ['ctrl','s'], ['pagedown'], ['volume_up'], ['volume_mute'], ['media_play_pause'], ['alt','left'], ['win','d'].",
+            },
+            "app": {"type": "STRING", "description": "App alias/executable or URL for op='open_app', e.g. 'camera', 'mspaint.exe', 'notepad', 'https://...'."},
             "label": {"type": "STRING", "description": "Visible button/link text to auto-find and click if id/(x,y) are omitted."},
-            "delta": {"type": "INTEGER"},
+            "direction": {
+                "type": "STRING",
+                "description": "For op='scroll': 'down' | 'up' | 'left' | 'right'. Automatically scrolls the active window center.",
+            },
+            "amount": {
+                "type": "INTEGER",
+                "description": "For op='scroll': number of wheel notches (default 6; use 10-15 for a big scroll).",
+            },
+            "delta": {
+                "type": "INTEGER",
+                "description": "Alternative to direction+amount for op='scroll': negative scrolls down (e.g. -6), positive scrolls up (e.g. +6).",
+            },
             "timeout_ms": {"type": "INTEGER"},
         },
         "required": ["op"],
