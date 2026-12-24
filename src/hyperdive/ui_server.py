@@ -29,6 +29,7 @@ from hyperdive.config import load_env_map, provider_statuses, resolve_provider
 from hyperdive.dpi import get_foreground_window_info, get_primary_screen_size
 from hyperdive.engine import PerceptionEngine
 from hyperdive.executor import SpeculativeExecutor
+from hyperdive.fast_intent import try_fast_intent
 from hyperdive.live_omni import (
     GeminiLiveAdapter,
     LiveSessionConfig,
@@ -905,6 +906,28 @@ class HyperDiveUiController:
         if input_mode in ("chat", "chat_speak", "voice"):
             with self._lock:
                 self._input_mode = input_mode
+
+        # Sub-20ms Local Intent Fast-Path (0 LLM calls for window/tab switches, scroll, pause, known apps, macros).
+        if not self._config.lazy_perception or self._perception is not None:
+            try:
+                perc = self._ensure_perception()
+                tool_srv = self._ensure_live_tool_srv(perc, self._control_mode)
+                fast = try_fast_intent(clean_goal, tool_srv)
+                if fast is not None and fast.handled:
+                    self._push_event(
+                        "run_end",
+                        f"⚡ {fast.summary} ({fast.elapsed_ms:.1f}ms · local 0-LLM)",
+                        meta={"status": "done", "fast_intent": fast.intent, "ttfa_ms": round(fast.elapsed_ms, 1)},
+                    )
+                    return {
+                        "started": False,
+                        "fast_handled": True,
+                        "intent": fast.intent,
+                        "summary": fast.summary,
+                        "elapsed_ms": round(fast.elapsed_ms, 2),
+                    }
+            except Exception:
+                pass
 
         if provider in ("gemini_live", "qwen_omni"):
             return self._start_live_omni_run(goal=clean_goal, provider=provider, tier=tier)

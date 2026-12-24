@@ -45,11 +45,12 @@ LIVE_SYSTEM_INSTRUCTION = (
     "3. WINDOW & SESSION CONTINUITY — NEVER OPEN DUPLICATE WINDOWS:\n"
     "   - Whenever the user asks to 'go back to X', 'switch to X', or refers to an earlier app/page/image "
     "(e.g., ChatGPT, Chrome, Camera, Paint, VS Code), **ALWAYS call `focus_window(query='X')` FIRST** "
-    "(checks open/minimized windows AND session memory and auto-switches browser tabs in <10ms!).\n"
-    "   - NEVER call `open_app('chrome.exe')` when Chrome or that site is already open — use `focus_window` instead!\n"
+    "(or `browser_action(action='switch_tab', query='X')` when Chrome CDP is open — checks exact URL + title across all windows in <10ms!).\n"
+    "   - NEVER call `open_app('chrome.exe')` when Chrome or that site is already open — use `focus_window` / `browser_action` instead!\n"
     "   - Use `open_app` only for an app not currently open (e.g., `camera`, `mspaint.exe`, `notepad.exe`) or a specific new URL.\n"
     "4. MINIMUM ROUND-TRIPS:\n"
-    "   - Never call `get_screen_delta` before `focus_window`, `open_app`, or `draw_on_canvas`.\n"
+    "   - Never call `get_screen_delta` before `focus_window`, `browser_action`, `open_app`, or `draw_on_canvas`.\n"
+    "   - For web pages when CDP is active, prefer `browser_action` (`read_page`, `click`, `fill`, `switch_tab`) over slow pixel loops.\n"
     "   - Batch consecutive clicks/typing/hotkeys into ONE `act_batch` call.\n"
     "5. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, OR ILLUSTRATION: ALWAYS use `draw_on_canvas`.\n"
     "6. For complex reasoning or dense UIs, call `smart_plan(task)` first.\n"
@@ -127,11 +128,13 @@ class LiveEvent:
     tool_name: str = ""
     tool_result: dict[str, Any] = field(default_factory=dict)
     epoch: int = 0
+    silent: bool = False
 
 
 LIVE_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "focus_window",
+        "browser_action",
         "get_screen_delta",
         "inspect_screen",
         "highlight",
@@ -144,6 +147,11 @@ LIVE_TOOL_NAMES: frozenset[str] = frozenset(
         "watch_reflex",
     }
 )
+
+# 1-shot terminal tools that support Gemini 4 Live NON_BLOCKING + SILENT scheduling on clean success
+# (eliminates ~2s of wasted verbal confirmation audio while immediately flashing a desktop HUD toast;
+# falls back to scheduling='INTERRUPT' on any miss, Tutor block, or error!).
+NON_BLOCKING_TOOL_NAMES: frozenset[str] = frozenset({"focus_window", "highlight", "clear_hud"})
 
 
 def _to_gemini_schema(node: dict[str, Any]) -> dict[str, Any]:
@@ -284,13 +292,14 @@ def _gemini_tool_declarations() -> list[dict[str, Any]]:
         else:
             params = _to_gemini_schema(tool["inputSchema"])
 
-        decls.append(
-            {
-                "name": name,
-                "description": tool["description"],
-                "parameters": params,
-            }
-        )
+        decl: dict[str, Any] = {
+            "name": name,
+            "description": tool["description"],
+            "parameters": params,
+        }
+        if name in NON_BLOCKING_TOOL_NAMES:
+            decl["behavior"] = "NON_BLOCKING"
+        decls.append(decl)
     return decls
 
 
@@ -566,7 +575,30 @@ class GeminiLiveAdapter:
                         res = {"error": f"{type(exc).__name__}: {exc}"}
                 else:
                     res = {"error": "No tool server attached"}
-                responses.append({"id": call_id, "name": name, "response": {"result": res}})
+                fn_resp: dict[str, Any] = {"id": call_id, "name": name, "response": {"result": res}}
+                is_silent = False
+                if name in NON_BLOCKING_TOOL_NAMES and isinstance(res, dict):
+                    clean_ok = (
+                        (name == "focus_window" and res.get("focused") is True and not res.get("error"))
+                        or (name == "clear_hud" and res.get("cleared") is True)
+                        or (name == "highlight" and int(res.get("highlighted", 0)) > 0 and not res.get("missing_ids"))
+                    )
+                    if clean_ok:
+                        fn_resp["scheduling"] = "SILENT"
+                        is_silent = True
+                        # Flash a crisp <5ms desktop HUD confirmation instead of 2s of audio chatter!
+                        perc = getattr(self.tool_server, "perception", None)
+                        hud = getattr(perc, "hud", None)
+                        if hud is not None and name == "focus_window":
+                            win_title = (res.get("window") or {}).get("title", "")
+                            tab_name = res.get("switched_tab") or ""
+                            try:
+                                hud.set_boxes([], banner=f"HyperDive ⚡ Back on {tab_name or win_title}"[:100])
+                            except Exception:
+                                pass
+                    else:
+                        fn_resp["scheduling"] = "INTERRUPT"
+                responses.append(fn_resp)
                 events.append(
                     self._emit(
                         LiveEvent(
@@ -574,6 +606,7 @@ class GeminiLiveAdapter:
                             tool_name=name,
                             tool_result=res,
                             epoch=call_epoch,
+                            silent=is_silent,
                         )
                     )
                 )
@@ -614,7 +647,7 @@ class GeminiLiveAdapter:
                 collected.extend(evts)
                 done_now = False
                 for ev in evts:
-                    if ev.kind == "tool_call":
+                    if ev.kind == "tool_call" and not ev.silent:
                         pending_tool_followup = True
                     elif ev.kind == "go_away":
                         done_now = True
@@ -959,7 +992,7 @@ class PersistentLiveSession:
             self._turn_events.append(ev)
             if self._on_event is not None:
                 self._on_event(ev)
-            if ev.kind == "tool_call":
+            if ev.kind == "tool_call" and not ev.silent:
                 self._pending_tool_followup = True
             elif ev.kind in ("interrupted", "go_away"):
                 self._pending_tool_followup = False

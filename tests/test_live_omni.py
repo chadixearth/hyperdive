@@ -154,9 +154,12 @@ def test_gemini_live_chat_mode_websocket_tools_and_interruption() -> None:
         # Proactive video is disabled by default so Gemini never babbles unprompted on pixel changes!
         assert "proactivity" not in setup
         decl_names = {d["name"] for d in setup["tools"][0]["functionDeclarations"]}
-        assert {"focus_window", "get_screen_delta", "act_batch", "highlight", "watch_reflex"} <= decl_names
-        # Blocking tool calls (no NON_BLOCKING) so Gemini waits for toolResponse before turnComplete!
-        assert "behavior" not in setup["tools"][0]["functionDeclarations"][0]
+        assert {"focus_window", "browser_action", "get_screen_delta", "act_batch", "highlight", "watch_reflex"} <= decl_names
+        # Blocking tools (get_screen_delta, act_batch) omit behavior; 1-shot focus_window uses NON_BLOCKING!
+        decls_by_name = {d["name"]: d for d in setup["tools"][0]["functionDeclarations"]}
+        assert "behavior" not in decls_by_name["get_screen_delta"]
+        assert "behavior" not in decls_by_name["act_batch"]
+        assert decls_by_name["focus_window"]["behavior"] == "NON_BLOCKING"
 
         # Verify realtimeInput used `video` and `text` (never deprecated `media`)
         assert "video" in received_client_msgs[1]["realtimeInput"]
@@ -384,23 +387,46 @@ def test_persistent_live_session_streams_16khz_pcm_audio_and_audio_end() -> None
         assert received_audio[0]["mimeType"] == "audio/pcm;rate=16000"
         assert base64.b64decode(received_audio[0]["data"]) == chunk
 
-        # Verify pre-tool audio flush cuts accidental filler playback immediately when a toolCall arrives!
+        # Verify pre-tool audio flush + NON_BLOCKING SILENT vs INTERRUPT scheduling!
         adapter.playback.enqueue(b"\x01\x02" * 500)
         assert adapter.playback.buffered_bytes > 0
 
         class _FakeWs:
-            sent: list[str] = []
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
 
             async def send(self, payload: str) -> None:
-                self.sent.append(payload)
+                self.sent.append(json.loads(payload))
 
-        asyncio.run(
+        class _StubFocusSrv:
+            def __init__(self, ok: bool) -> None:
+                self.ok = ok
+                self.perception = None
+
+            def call_tool(self, _name: str, _args: dict) -> dict:
+                return {"focused": self.ok, "window": {"title": "ChatGPT"}}
+
+        fake_ws = _FakeWs()
+        adapter.tool_server = _StubFocusSrv(ok=True)  # type: ignore[assignment]
+        ev_ok = asyncio.run(
             adapter.handle_server_message(
-                _FakeWs(),
-                {"toolCall": {"functionCalls": [{"id": "c1", "name": "focus_window", "args": {"list_only": True}}]}},
+                fake_ws,
+                {"toolCall": {"functionCalls": [{"id": "c1", "name": "focus_window", "args": {"query": "ChatGPT"}}]}},
             )
         )
         assert adapter.playback.buffered_bytes == 0
+        assert ev_ok[0].silent is True
+        assert fake_ws.sent[-1]["toolResponse"]["functionResponses"][0]["scheduling"] == "SILENT"
+
+        adapter.tool_server = _StubFocusSrv(ok=False)  # type: ignore[assignment]
+        ev_miss = asyncio.run(
+            adapter.handle_server_message(
+                fake_ws,
+                {"toolCall": {"functionCalls": [{"id": "c2", "name": "focus_window", "args": {"query": "Missing"}}]}},
+            )
+        )
+        assert ev_miss[0].silent is False
+        assert fake_ws.sent[-1]["toolResponse"]["functionResponses"][0]["scheduling"] == "INTERRUPT"
     finally:
         session.close()
         async def _shutdown_srv() -> None:

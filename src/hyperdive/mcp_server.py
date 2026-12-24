@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable, TextIO
 
 from hyperdive import __version__
+from hyperdive.browser_cdp import BrowserCdpClient
 from hyperdive.canvas_draw import image_to_cf_dib, render_vector_scene
 from hyperdive.capture import encode_visual_crop
 from hyperdive.config import resolve_provider
@@ -361,6 +362,35 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "browser_action",
+        "description": (
+            "Native Chrome/Edge DevTools Protocol (CDP) multi-tab & DOM tool (<15ms). "
+            "Supports action='list_tabs' | 'switch_tab' (matches URL + title across all windows, falls back to focus_window if CDP off) "
+            "| 'navigate' | 'read_page' (extracts visible text & clickable DOM elements without OCR) "
+            "| 'click' (clicks button/link by text or CSS selector, safety-gated) | 'fill' (types into input/textarea/ChatGPT box)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list_tabs", "switch_tab", "navigate", "read_page", "click", "fill"],
+                    "description": "Browser CDP operation to run.",
+                },
+                "query": {"type": "string", "default": "", "description": "Tab title/URL or input field label query."},
+                "url": {"type": "string", "default": "", "description": "Target URL for action='navigate'."},
+                "text": {"type": "string", "default": "", "description": "Visible button/link text for action='click'."},
+                "value": {"type": "string", "default": "", "description": "Text to type for action='fill'."},
+                "selector": {"type": "string", "default": "", "description": "Optional CSS selector for click/fill."},
+                "new_tab": {"type": "boolean", "default": False, "description": "Open in a new tab for action='navigate'."},
+                "press_enter": {"type": "boolean", "default": False, "description": "Press Enter after action='fill'."},
+                "max_chars": {"type": "integer", "default": 3000, "minimum": 200, "maximum": 8000},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -380,6 +410,7 @@ class HyperDiveMcpServer:
         get_active_window: Callable | None = None,
         list_windows_fn: Callable[[], list[dict[str, Any]]] | None = None,
         focus_hwnd_fn: Callable[[int], bool] | None = None,
+        cdp: BrowserCdpClient | None = None,
         memory: ProceduralMemory | None = None,
         enable_memory: bool = True,
     ) -> None:
@@ -419,6 +450,10 @@ class HyperDiveMcpServer:
             killswitch=self.perception.killswitch,
             confirm_callback=confirm_callback,
             get_active_window=self._get_active_window,
+        )
+        self.cdp = cdp or BrowserCdpClient(
+            policy=self.executor._policy,
+            confirm_callback=confirm_callback,
         )
 
     @property
@@ -526,6 +561,16 @@ class HyperDiveMcpServer:
                     for e in recent
                 )
             )
+        try:
+            if self.cdp.available():
+                tabs = self.cdp.list_tabs()[:10]
+                if tabs:
+                    lines.append(
+                        "OPEN BROWSER TABS (CDP): "
+                        + "; ".join(f"{t.title[:48]} ({t.url[:70]})" for t in tabs)
+                    )
+        except Exception:
+            pass
         return "\n".join(lines)
 
     def _match_open_or_remembered_window(
@@ -664,6 +709,69 @@ class HyperDiveMcpServer:
                 "node_hashes": hashes,
                 "open_windows": self._compact_open_windows(limit=10),
             }
+
+        if name == "browser_action":
+            action = str(args.get("action", "list_tabs")).strip().lower()
+            query = str(args.get("query", "")).strip()
+            mode = self.control_mode
+            if action == "list_tabs":
+                if not self.cdp.available():
+                    return {
+                        "cdp_available": False,
+                        "tabs": [],
+                        "open_windows": self._compact_open_windows(limit=10),
+                        "tip": "Launch Chrome/Edge with --remote-debugging-port=9222 for full multi-tab CDP control.",
+                    }
+                tabs = self.cdp.list_tabs()
+                return {"cdp_available": True, "tabs": [t.to_dict() for t in tabs[:20]]}
+            if action == "switch_tab":
+                res_cdp = self.cdp.switch_tab(query, control_mode=mode)
+                if res_cdp.get("switched"):
+                    tab_info = res_cdp.get("tab") or {}
+                    self._record_session_event("browser_action", f"switched CDP tab '{tab_info.get('title', query)}'")
+                    return res_cdp
+                if not res_cdp.get("cdp_available"):
+                    # Seamless fallback to Win32 focus_window + UIA tab recovery!
+                    fb = self.call_tool("focus_window", {"query": query})
+                    return {"cdp_available": False, "fallback": "focus_window", **fb}
+                return res_cdp
+            if action == "navigate":
+                res_nav = self.cdp.navigate(
+                    str(args.get("url", "")),
+                    new_tab=bool(args.get("new_tab", False)),
+                    tab_query=query,
+                    control_mode=mode,
+                )
+                if res_nav.get("navigated"):
+                    self._record_session_event("browser_action", f"navigated to {res_nav.get('url', '')}")
+                return res_nav
+            if action == "read_page":
+                return self.cdp.read_page(
+                    tab_query=query,
+                    max_chars=int(args.get("max_chars", 3000)),
+                )
+            if action == "click":
+                res_clk = self.cdp.click_element(
+                    str(args.get("text", "")),
+                    selector=str(args.get("selector", "")),
+                    tab_query=query,
+                    control_mode=mode,
+                )
+                if res_clk.get("clicked"):
+                    self._record_session_event("browser_action", f"CDP clicked '{res_clk.get('label', '')}'")
+                return res_clk
+            if action == "fill":
+                res_fill = self.cdp.fill_element(
+                    query,
+                    str(args.get("value", "")),
+                    selector=str(args.get("selector", "")),
+                    press_enter=bool(args.get("press_enter", False)),
+                    control_mode=mode,
+                )
+                if res_fill.get("filled"):
+                    self._record_session_event("browser_action", f"CDP filled '{res_fill.get('label', '')}'")
+                return res_fill
+            raise ValueError(f"Unsupported browser_action: {action!r}")
 
         if name == "highlight":
             ids = [int(i) for i in (args.get("ids") or [])]
