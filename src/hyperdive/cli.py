@@ -631,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
             api_key=api_key,
             ws_url=ws_url,
             voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
+            language_code=env.get("HYPERDIVE_LIVE_LANGUAGE", "en-US") or "en-US",
             thinking_level="MINIMAL",
             proactive_video=False,
             video_fps=0.5,
@@ -708,10 +709,19 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
 
+            speech_tail_until = [0.0]
+
             def _on_mic_chunk(pcm: bytes, rms: float) -> None:
                 if player is not None and player.is_speaking and rms < 0.06:
                     return
-                session.send_audio_pcm(pcm)
+                now = time.perf_counter()
+                if rms >= 0.008:
+                    speech_tail_until[0] = now + 0.65
+                    session.send_audio_pcm(pcm)
+                elif now <= speech_tail_until[0]:
+                    session.send_audio_pcm(pcm)
+                else:
+                    session.send_audio_pcm(b"\x00" * len(pcm))
 
             mic = WinMmMicRecorder(on_chunk=_on_mic_chunk)
             mic.start()
@@ -741,13 +751,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Live Voice error: {exc}", file=sys.stderr)
             return 1
         finally:
-            if mic is not None:
-                mic.stop()
-            session.send_audio_end()
-            session.close()
-            if player is not None:
-                player.close()
-            tool_srv.close()
+            try:
+                if mic is not None:
+                    mic.stop()
+                session.send_audio_end()
+                session.close()
+                if player is not None:
+                    player.close()
+                tool_srv.close()
+            except KeyboardInterrupt:
+                pass
 
     if args.command == "pip":
         session = PipDesktopSession()

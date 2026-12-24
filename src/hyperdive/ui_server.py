@@ -519,6 +519,7 @@ class HyperDiveUiController:
             api_key=api_key,
             ws_url=ws_url or None,
             voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
+            language_code=env.get("HYPERDIVE_LIVE_LANGUAGE", "en-US") or "en-US",
             thinking_level="MINIMAL",
             proactive_video=False,
             video_fps=0.5,
@@ -627,6 +628,7 @@ class HyperDiveUiController:
             pass
 
         voice_start_epoch = perc.clock.current
+        speech_tail_until = [0.0]
 
         def _on_mic_chunk(pcm: bytes, rms: float) -> None:
             # Double-Esc hardware kill-switch immediately silences AI playback and mutes mic.
@@ -647,7 +649,16 @@ class HyperDiveUiController:
             # Soft echo gate while laptop speaker is outputting AI voice (headphones bypass easily).
             if self._live_audio_player is not None and self._live_audio_player.is_speaking and rms < 0.06:
                 return
-            session.send_audio_pcm(pcm)
+            # Gentle ambient noise squelch: zero out tiny steady room hiss (<0.008 RMS) outside a
+            # 650ms speech tail so server VAD never hallucinates foreign words from mic static.
+            now = time.perf_counter()
+            if rms >= 0.008:
+                speech_tail_until[0] = now + 0.65
+                session.send_audio_pcm(pcm)
+            elif now <= speech_tail_until[0]:
+                session.send_audio_pcm(pcm)
+            else:
+                session.send_audio_pcm(b"\x00" * len(pcm))
 
         mic = WinMmMicRecorder(on_chunk=_on_mic_chunk)
         try:
@@ -999,6 +1010,7 @@ class HyperDiveUiController:
             api_key=api_key,
             ws_url=ws_url or None,
             voice_name=env.get("HYPERDIVE_LIVE_VOICE", "Kore") or "Kore",
+            language_code=env.get("HYPERDIVE_LIVE_LANGUAGE", "en-US") or "en-US",
             thinking_level=thinking_lvl,  # type: ignore[arg-type]
             proactive_video=False,
             video_fps=0.5,
@@ -1502,6 +1514,12 @@ def run_ui(
     except KeyboardInterrupt:
         print("\nShutting down HyperDive Companion UI...")
     finally:
-        server.close()
-        controller.close()
+        try:
+            server.close()
+        except KeyboardInterrupt:
+            pass
+        try:
+            controller.close()
+        except KeyboardInterrupt:
+            pass
     return 0

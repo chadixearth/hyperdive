@@ -7,6 +7,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import io
+import math
 import threading
 import time
 from typing import Callable, Protocol
@@ -75,10 +76,12 @@ class LocalVad:
         if not pcm_bytes or len(pcm_bytes) < 4:
             return VadResult(False, False, False, 0.0, 0.0, (time.perf_counter() - t0) * 1000.0)
 
-        samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        rms = float(np.sqrt(np.mean(samples * samples)))
-        signs = samples >= 0
-        zcr = float(np.mean(signs[1:] != signs[:-1])) if samples.size > 1 else 0.0
+        raw = np.frombuffer(pcm_bytes, dtype=np.int16)
+        n = raw.size
+        f64 = raw.astype(np.float64)
+        rms = math.sqrt(float(np.dot(f64, f64)) / n) / 32768.0
+        signs = raw >= 0
+        zcr = float(np.count_nonzero(signs[1:] != signs[:-1])) / (n - 1) if n > 1 else 0.0
 
         dynamic_thresh = max(self._base_thresh, self._noise_floor * 2.4)
         voice_like = rms >= dynamic_thresh and (self._min_zcr <= zcr <= self._max_zcr)

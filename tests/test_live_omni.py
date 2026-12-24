@@ -148,6 +148,7 @@ def test_gemini_live_chat_mode_websocket_tools_and_interruption() -> None:
         setup = received_client_msgs[0]["setup"]
         assert setup["model"] == "models/gemini-4-live"
         assert setup["generationConfig"]["responseModalities"] == ["AUDIO"]
+        assert setup["generationConfig"]["speechConfig"]["languageCode"] == "en-US"
         assert "outputAudioTranscription" in setup
         assert setup["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MINIMAL"
         # Proactive video is disabled by default so Gemini never babbles unprompted on pixel changes!

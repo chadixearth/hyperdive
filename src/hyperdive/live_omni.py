@@ -52,7 +52,9 @@ LIVE_SYSTEM_INSTRUCTION = (
     "   - Never call `get_screen_delta` before `focus_window`, `open_app`, or `draw_on_canvas`.\n"
     "   - Batch consecutive clicks/typing/hotkeys into ONE `act_batch` call.\n"
     "5. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, OR ILLUSTRATION: ALWAYS use `draw_on_canvas`.\n"
-    "6. For complex reasoning or dense UIs, call `smart_plan(task)` first."
+    "6. For complex reasoning or dense UIs, call `smart_plan(task)` first.\n"
+    "7. LANGUAGE (STRICT): ALWAYS understand, transcribe, and speak ONLY in English (en-US) unless the user "
+    "explicitly asks to switch languages. Ignore ambient noise/static and NEVER spontaneously reply in Spanish or another language."
 )
 
 
@@ -94,6 +96,7 @@ class LiveSessionConfig:
     api_key: str | None = None
     ws_url: str | None = None
     voice_name: str = "Kore"
+    language_code: str = "en-US"
     thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH"] = "MINIMAL"
     proactive_video: bool = False  # Off by default so Gemini never babbles unprompted on screen changes!
     video_fps: float = 0.5
@@ -355,9 +358,12 @@ class GeminiLiveAdapter:
             "thinkingConfig": {"thinkingLevel": self.config.thinking_level},
         }
         if modality == "AUDIO":
-            gen_cfg["speechConfig"] = {
+            speech_cfg: dict[str, Any] = {
                 "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": self.config.voice_name}}
             }
+            if self.config.language_code:
+                speech_cfg["languageCode"] = self.config.language_code
+            gen_cfg["speechConfig"] = speech_cfg
 
         sys_text = self.config.system_instruction
         if self.tool_server is not None and hasattr(self.tool_server, "session_context_summary"):

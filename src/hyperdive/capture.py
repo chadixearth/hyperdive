@@ -7,6 +7,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 import io
+import threading
 import time
 from typing import Iterable, Sequence
 
@@ -523,14 +524,25 @@ class ScreenCapturer:
         self._last_raw_frame = None
 
     def close(self) -> None:
-        if self._camera is not None:
+        cam = self._camera
+        self._camera = None
+        if cam is not None:
+            # dxcam.stop() internally joins its capture thread for up to 10s, which makes Ctrl+C
+            # feel frozen on Windows WGC/DXGI; bound teardown to 0.5s on a daemon thread.
+            def _stop_cam() -> None:
+                try:
+                    if getattr(cam, "is_capturing", False):
+                        cam.stop()
+                    cam.release()
+                except BaseException:
+                    pass
+
+            t = threading.Thread(target=_stop_cam, name="hyperdive-cap-close", daemon=True)
+            t.start()
+            t.join(timeout=0.5)
+        if self._gdi is not None:
             try:
-                if getattr(self._camera, "is_capturing", False):
-                    self._camera.stop()
-                self._camera.release()
+                self._gdi.close()
             except Exception:
                 pass
-            self._camera = None
-        if self._gdi is not None:
-            self._gdi.close()
             self._gdi = None
