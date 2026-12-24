@@ -19,6 +19,7 @@ from hyperdive.live_omni import (
 )
 from hyperdive.mcp_server import HyperDiveMcpServer
 from hyperdive.protocol import (
+    AbortReason,
     ActiveWindow,
     ControlMode,
     EpochClock,
@@ -159,6 +160,7 @@ def test_gemini_live_chat_mode_websocket_tools_and_interruption() -> None:
         decls_by_name = {d["name"]: d for d in setup["tools"][0]["functionDeclarations"]}
         assert "behavior" not in decls_by_name["get_screen_delta"]
         assert "behavior" not in decls_by_name["act_batch"]
+        assert "epoch" not in decls_by_name["act_batch"]["parameters"]["properties"]
         assert decls_by_name["focus_window"]["behavior"] == "NON_BLOCKING"
 
         # Verify realtimeInput used `video` and `text` (never deprecated `media`)
@@ -337,8 +339,9 @@ def test_persistent_live_session_streams_16khz_pcm_audio_and_audio_end() -> None
         assert "setup" in setup
         assert "inputAudioTranscription" in setup["setup"]
         vad_cfg = (setup["setup"].get("realtimeInputConfig") or {}).get("automaticActivityDetection") or {}
+        assert vad_cfg.get("startOfSpeechSensitivity") == "START_SENSITIVITY_LOW"
         assert vad_cfg.get("endOfSpeechSensitivity") == "END_SENSITIVITY_HIGH"
-        assert vad_cfg.get("silenceDurationMs") == 280
+        assert vad_cfg.get("silenceDurationMs") == 420
         await ws.send(json.dumps({"setupComplete": {}}))
         async for raw in ws:
             msg = json.loads(raw)
@@ -427,6 +430,26 @@ def test_persistent_live_session_streams_16khz_pcm_audio_and_audio_end() -> None
         )
         assert ev_miss[0].silent is False
         assert fake_ws.sent[-1]["toolResponse"]["functionResponses"][0]["scheduling"] == "INTERRUPT"
+
+        # Verify GeminiLiveAdapter always stamps live client epoch on act_batch (zero stale_epoch errors!).
+        clock.bump(AbortReason.DOUBLE_ESC, details="test bump")  # clock.current is now 2
+        seen_epochs: list[int] = []
+
+        class _EpochSpySrv:
+            perception = None
+
+            def call_tool(self, _name: str, args: dict) -> dict:
+                seen_epochs.append(int(args.get("epoch", -1)))
+                return {"completed": True}
+
+        adapter.tool_server = _EpochSpySrv()  # type: ignore[assignment]
+        asyncio.run(
+            adapter.handle_server_message(
+                fake_ws,
+                {"toolCall": {"functionCalls": [{"id": "c3", "name": "act_batch", "args": {"epoch": 999, "actions": []}}]}},
+            )
+        )
+        assert seen_epochs == [clock.current]
     finally:
         session.close()
         async def _shutdown_srv() -> None:

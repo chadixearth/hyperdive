@@ -365,20 +365,21 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "browser_action",
         "description": (
-            "Native Chrome/Edge DevTools Protocol (CDP) multi-tab & DOM tool (<15ms). "
-            "Supports action='list_tabs' | 'switch_tab' (matches URL + title across all windows, falls back to focus_window if CDP off) "
-            "| 'navigate' | 'read_page' (extracts visible text & clickable DOM elements without OCR) "
-            "| 'click' (clicks button/link by text or CSS selector, safety-gated) | 'fill' (types into input/textarea/ChatGPT box)."
+            "Universal Chrome/Edge/Brave multi-tab & web tool (uses CDP when open, or automatic native Windows UIA "
+            "TabItem/element fallback so it ALWAYS works on normal Chrome without special flags!). "
+            "Supports action='list_tabs' | 'switch_tab' (query) | 'close_tabs' (query to close OR keep to close all OTHER tabs!) "
+            "| 'navigate' (url) | 'read_page' | 'click' (text) | 'fill' (query, value, press_enter)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list_tabs", "switch_tab", "navigate", "read_page", "click", "fill"],
-                    "description": "Browser CDP operation to run.",
+                    "enum": ["list_tabs", "switch_tab", "close_tabs", "navigate", "read_page", "click", "fill"],
+                    "description": "Browser operation to run.",
                 },
-                "query": {"type": "string", "default": "", "description": "Tab title/URL or input field label query."},
+                "query": {"type": "string", "default": "", "description": "Tab title/URL to switch/close, or input field label."},
+                "keep": {"type": "string", "default": "", "description": "For action='close_tabs': keep tabs matching this text and close all OTHER tabs."},
                 "url": {"type": "string", "default": "", "description": "Target URL for action='navigate'."},
                 "text": {"type": "string", "default": "", "description": "Visible button/link text for action='click'."},
                 "value": {"type": "string", "default": "", "description": "Text to type for action='fill'."},
@@ -410,6 +411,7 @@ class HyperDiveMcpServer:
         get_active_window: Callable | None = None,
         list_windows_fn: Callable[[], list[dict[str, Any]]] | None = None,
         focus_hwnd_fn: Callable[[int], bool] | None = None,
+        list_tabs_fn: Callable[[int, str], list[dict[str, Any]]] | None = None,
         cdp: BrowserCdpClient | None = None,
         memory: ProceduralMemory | None = None,
         enable_memory: bool = True,
@@ -436,6 +438,7 @@ class HyperDiveMcpServer:
         else:
             self._list_windows = lambda: []
         self._focus_hwnd = focus_hwnd_fn or focus_window_hwnd
+        self._list_tabs_for_hwnd = list_tabs_fn
         self._session_log: deque[dict[str, Any]] = deque(maxlen=25)
         self._window_memory: dict[int, dict[str, Any]] = {}
 
@@ -569,9 +572,69 @@ class HyperDiveMcpServer:
                         "OPEN BROWSER TABS (CDP): "
                         + "; ".join(f"{t.title[:48]} ({t.url[:70]})" for t in tabs)
                     )
+            else:
+                uia_tabs = self._list_uia_browser_tabs()[:12]
+                if uia_tabs:
+                    lines.append(
+                        "OPEN BROWSER TABS (UIA): "
+                        + "; ".join(f"{t['title'][:48]} ({t['exe']})" for t in uia_tabs)
+                    )
         except Exception:
             pass
         return "\n".join(lines)
+
+    def _list_uia_browser_tabs(self) -> list[dict[str, Any]]:
+        browser_exes = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}
+        all_tabs: list[dict[str, Any]] = []
+        for win in self._list_windows():
+            exe = str(win.get("exe", "")).lower()
+            if exe not in browser_exes:
+                continue
+            hwnd = int(win.get("hwnd", 0))
+            if not hwnd:
+                continue
+            try:
+                if self._list_tabs_for_hwnd is not None:
+                    tabs = self._list_tabs_for_hwnd(hwnd, exe)
+                elif hasattr(self.perception.uia, "list_browser_tabs"):
+                    tabs = self.perception.uia.list_browser_tabs(hwnd, exe=exe)
+                else:
+                    tabs = []
+                all_tabs.extend(tabs)
+            except Exception:
+                continue
+        return all_tabs
+
+    def _find_node_by_label(self, label_text: str, *, roles: tuple[str, ...] | None = None) -> UiNode | None:
+        q = label_text.strip().lower()
+        if not q:
+            return None
+        tokens = [tok for tok in q.replace("-", " ").split() if len(tok) >= 2]
+        best: UiNode | None = None
+        best_score = 0
+        for node in self._node_map.values():
+            if roles and node.role not in roles:
+                continue
+            n_low = (node.name or "").strip().lower()
+            if not n_low:
+                continue
+            score = 0
+            if n_low == q:
+                score = 120
+            elif q in n_low:
+                score = 85
+            elif n_low in q and len(n_low) >= 3:
+                score = 55
+            elif tokens:
+                hits = sum(1 for tok in tokens if tok in n_low)
+                if hits == len(tokens):
+                    score = 70
+                elif hits > 0:
+                    score = hits * 20
+            if score > best_score:
+                best_score = score
+                best = node
+        return best
 
     def _match_open_or_remembered_window(
         self,
@@ -713,64 +776,203 @@ class HyperDiveMcpServer:
         if name == "browser_action":
             action = str(args.get("action", "list_tabs")).strip().lower()
             query = str(args.get("query", "")).strip()
+            keep = str(args.get("keep", "")).strip()
             mode = self.control_mode
+
             if action == "list_tabs":
-                if not self.cdp.available():
-                    return {
-                        "cdp_available": False,
-                        "tabs": [],
-                        "open_windows": self._compact_open_windows(limit=10),
-                        "tip": "Launch Chrome/Edge with --remote-debugging-port=9222 for full multi-tab CDP control.",
-                    }
-                tabs = self.cdp.list_tabs()
-                return {"cdp_available": True, "tabs": [t.to_dict() for t in tabs[:20]]}
+                if self.cdp.available():
+                    tabs = self.cdp.list_tabs()
+                    return {"backend": "cdp", "cdp_available": True, "tabs": [t.to_dict() for t in tabs[:20]]}
+                uia_tabs = self._list_uia_browser_tabs()
+                return {
+                    "backend": "uia",
+                    "cdp_available": False,
+                    "tabs": [{"title": t["title"], "exe": t["exe"], "hwnd": t["hwnd"]} for t in uia_tabs[:20]],
+                    "open_windows": self._compact_open_windows(limit=10),
+                }
+
             if action == "switch_tab":
-                res_cdp = self.cdp.switch_tab(query, control_mode=mode)
-                if res_cdp.get("switched"):
-                    tab_info = res_cdp.get("tab") or {}
-                    self._record_session_event("browser_action", f"switched CDP tab '{tab_info.get('title', query)}'")
-                    return res_cdp
-                if not res_cdp.get("cdp_available"):
-                    # Seamless fallback to Win32 focus_window + UIA tab recovery!
-                    fb = self.call_tool("focus_window", {"query": query})
-                    return {"cdp_available": False, "fallback": "focus_window", **fb}
-                return res_cdp
+                if self.cdp.available():
+                    res_cdp = self.cdp.switch_tab(query, control_mode=mode)
+                    if res_cdp.get("switched"):
+                        tab_info = res_cdp.get("tab") or {}
+                        self._record_session_event("browser_action", f"switched CDP tab '{tab_info.get('title', query)}'")
+                        return res_cdp
+                # Native Windows UIA TabItem switch (works on ANY Chrome/Edge without CDP!).
+                uia_tabs = self._list_uia_browser_tabs()
+                q_low = query.lower()
+                matched_tab = next((t for t in uia_tabs if q_low and q_low in str(t.get("title", "")).lower()), None)
+                if matched_tab is not None:
+                    if mode != ControlMode.CONTROL:
+                        return {"backend": "uia", "switched": False, "tutor_mode": True, "matched_tab": matched_tab}
+                    self._focus_hwnd(int(matched_tab["hwnd"]))
+                    time.sleep(0.05)
+                    self.executor._driver.click(int(matched_tab["cx"]), int(matched_tab["cy"]))
+                    time.sleep(0.06)
+                    step = self.perception.step(force_full=True, update_hud=False)
+                    self._refresh_node_map(step.delta)
+                    self._record_session_event("browser_action", f"switched UIA tab '{matched_tab['title']}'", step.delta.active_window)
+                    return {
+                        "backend": "uia",
+                        "switched": True,
+                        "tab": {"title": matched_tab["title"], "exe": matched_tab["exe"]},
+                        "delta": step.delta.to_dict(),
+                    }
+                fb = self.call_tool("focus_window", {"query": query})
+                return {"backend": "focus_window", "cdp_available": False, "fallback": "focus_window", **fb}
+
+            if action == "close_tabs":
+                if self.cdp.available():
+                    res_cl = self.cdp.close_tabs(query=query, keep=keep, control_mode=mode)
+                    if res_cl.get("closed"):
+                        self._record_session_event("browser_action", f"closed {res_cl['closed']} CDP tab(s)")
+                    return {"backend": "cdp", **res_cl}
+                # Native Windows UIA TabItem right-to-left middle-click close (works on ANY Chrome/Edge!).
+                uia_tabs = self._list_uia_browser_tabs()
+                if not uia_tabs:
+                    return {"backend": "uia", "closed": 0, "reason": "no_browser_tabs_found"}
+                q_low = query.lower()
+                k_low = keep.lower()
+                if k_low:
+                    keepers = [t for t in uia_tabs if k_low in str(t.get("title", "")).lower()]
+                    if not keepers:
+                        return {
+                            "backend": "uia",
+                            "closed": 0,
+                            "reason": f"keep_target_not_found:{keep}",
+                            "tabs": [t["title"] for t in uia_tabs],
+                        }
+                    keep_keys = {(t["hwnd"], t["title"], tuple(t["rect"])) for t in keepers}
+                    to_close = [t for t in uia_tabs if (t["hwnd"], t["title"], tuple(t["rect"])) not in keep_keys]
+                elif q_low:
+                    to_close = [t for t in uia_tabs if q_low in str(t.get("title", "")).lower()]
+                else:
+                    return {"backend": "uia", "closed": 0, "reason": "provide query or keep"}
+                if mode != ControlMode.CONTROL:
+                    return {"backend": "uia", "closed": 0, "tutor_mode": True, "would_close": [t["title"] for t in to_close]}
+                if not to_close:
+                    return {"backend": "uia", "closed": 0, "remaining_tabs": [t["title"] for t in uia_tabs]}
+                # Group by browser HWND and middle-click RIGHT-TO-LEFT so tab x-coords never shift!
+                closed_titles: list[str] = []
+                by_hwnd: dict[int, list[dict[str, Any]]] = {}
+                for t in to_close:
+                    by_hwnd.setdefault(int(t["hwnd"]), []).append(t)
+                for h_win, group in by_hwnd.items():
+                    self._focus_hwnd(h_win)
+                    time.sleep(0.06)
+                    for tab in sorted(group, key=lambda x: int(x["cx"]), reverse=True):
+                        self.executor._driver.click(int(tab["cx"]), int(tab["cy"]), button="middle")
+                        closed_titles.append(str(tab["title"]))
+                        time.sleep(0.04)
+                remaining = [t["title"] for t in self._list_uia_browser_tabs()]
+                self._record_session_event("browser_action", f"closed {len(closed_titles)} UIA tab(s): {', '.join(closed_titles[:4])}")
+                return {
+                    "backend": "uia",
+                    "closed": len(closed_titles),
+                    "closed_titles": closed_titles,
+                    "remaining_tabs": remaining,
+                }
+
             if action == "navigate":
-                res_nav = self.cdp.navigate(
-                    str(args.get("url", "")),
-                    new_tab=bool(args.get("new_tab", False)),
-                    tab_query=query,
-                    control_mode=mode,
+                url_str = str(args.get("url", "")).strip()
+                if self.cdp.available():
+                    res_nav = self.cdp.navigate(
+                        url_str,
+                        new_tab=bool(args.get("new_tab", False)),
+                        tab_query=query,
+                        control_mode=mode,
+                    )
+                    if res_nav.get("navigated"):
+                        self._record_session_event("browser_action", f"navigated to {res_nav.get('url', '')}")
+                        return res_nav
+                # Always work even without CDP by opening URL cleanly in the user's browser!
+                if not url_str:
+                    raise ValueError("navigate requires a non-empty url")
+                norm_url = url_str if "://" in url_str else f"https://{url_str}"
+                act_res = self.call_tool(
+                    "act_batch",
+                    {
+                        "epoch": self.perception.clock.current,
+                        "speech": f"Navigate to {norm_url}",
+                        "actions": [{"op": "open_app", "app": norm_url}],
+                        "return_delta": True,
+                    },
                 )
-                if res_nav.get("navigated"):
-                    self._record_session_event("browser_action", f"navigated to {res_nav.get('url', '')}")
-                return res_nav
+                return {"backend": "open_app", "navigated": bool(act_res.get("completed")), "url": norm_url, **act_res}
+
             if action == "read_page":
-                return self.cdp.read_page(
-                    tab_query=query,
-                    max_chars=int(args.get("max_chars", 3000)),
-                )
+                if self.cdp.available():
+                    return self.cdp.read_page(tab_query=query, max_chars=int(args.get("max_chars", 3000)))
+                delta_res = self.call_tool("get_screen_delta", {"force_full": True})
+                return {"backend": "uia", "cdp_available": False, **delta_res}
+
             if action == "click":
-                res_clk = self.cdp.click_element(
-                    str(args.get("text", "")),
-                    selector=str(args.get("selector", "")),
-                    tab_query=query,
-                    control_mode=mode,
+                target_text = str(args.get("text", "")).strip()
+                if self.cdp.available():
+                    res_clk = self.cdp.click_element(
+                        target_text,
+                        selector=str(args.get("selector", "")),
+                        tab_query=query,
+                        control_mode=mode,
+                    )
+                    if res_clk.get("clicked") or res_clk.get("halted_reason"):
+                        if res_clk.get("clicked"):
+                            self._record_session_event("browser_action", f"CDP clicked '{res_clk.get('label', '')}'")
+                        return res_clk
+                # UIA fallback: find visible element matching target_text & route through act_batch safety gate!
+                node = self._find_node_by_label(target_text)
+                if node is None:
+                    fresh = self.perception.step(force_full=True, update_hud=False)
+                    self._refresh_node_map(fresh.delta)
+                    node = self._find_node_by_label(target_text)
+                if node is None:
+                    return {"backend": "uia", "clicked": False, "reason": f"element_not_found:{target_text}"}
+                act_res = self.call_tool(
+                    "act_batch",
+                    {
+                        "epoch": self.perception.clock.current,
+                        "actions": [{"op": "click", "id": node.id}],
+                        "return_delta": True,
+                    },
                 )
-                if res_clk.get("clicked"):
-                    self._record_session_event("browser_action", f"CDP clicked '{res_clk.get('label', '')}'")
-                return res_clk
+                return {"backend": "uia", "clicked": bool(act_res.get("completed")), "label": node.name, **act_res}
+
             if action == "fill":
-                res_fill = self.cdp.fill_element(
-                    query,
-                    str(args.get("value", "")),
-                    selector=str(args.get("selector", "")),
-                    press_enter=bool(args.get("press_enter", False)),
-                    control_mode=mode,
+                val = str(args.get("value", ""))
+                press_ent = bool(args.get("press_enter", False))
+                if self.cdp.available():
+                    res_fill = self.cdp.fill_element(
+                        query,
+                        val,
+                        selector=str(args.get("selector", "")),
+                        press_enter=press_ent,
+                        tab_query=str(args.get("tab_query", "")),
+                        control_mode=mode,
+                    )
+                    if res_fill.get("filled") or res_fill.get("halted_reason"):
+                        if res_fill.get("filled"):
+                            self._record_session_event("browser_action", f"CDP filled '{res_fill.get('label', '')}'")
+                        return res_fill
+                # UIA fallback: find Edit/ComboBox matching query (or any Edit box) and click + type + optional Enter!
+                fresh = self.perception.step(force_full=True, update_hud=False)
+                self._refresh_node_map(fresh.delta)
+                node = self._find_node_by_label(query, roles=("Edit", "ComboBox")) if query else None
+                if node is None:
+                    node = next((n for n in self._node_map.values() if n.role in ("Edit", "ComboBox")), None)
+                if node is None:
+                    return {"backend": "uia", "filled": False, "reason": f"input_not_found:{query}"}
+                actions_list: list[dict[str, Any]] = [
+                    {"op": "click", "id": node.id},
+                    {"op": "type", "text": val},
+                ]
+                if press_ent:
+                    actions_list.append({"op": "hotkey", "keys": ["enter"]})
+                act_res = self.call_tool(
+                    "act_batch",
+                    {"epoch": self.perception.clock.current, "actions": actions_list, "return_delta": True},
                 )
-                if res_fill.get("filled"):
-                    self._record_session_event("browser_action", f"CDP filled '{res_fill.get('label', '')}'")
-                return res_fill
+                return {"backend": "uia", "filled": bool(act_res.get("completed")), "label": node.name, **act_res}
+
             raise ValueError(f"Unsupported browser_action: {action!r}")
 
         if name == "highlight":
@@ -814,8 +1016,8 @@ class HyperDiveMcpServer:
             active_win = live_win if live_win.exe else (self._last_active_window or live_win)
             self._last_active_window = active_win
 
-            # Self-healing node_map refresh: if any step references an element `id` not yet cached
-            # (or from an earlier window), capture a fresh ScreenDelta automatically before failing!
+            # Self-healing node_map refresh & fuzzy label click resolution:
+            # 1. If any step references an element `id` not yet cached, refresh ScreenDelta first.
             referenced_ids = [s.id for s in batch.actions if s.id is not None]
             if referenced_ids and any(rid not in self._node_map for rid in referenced_ids):
                 try:
@@ -825,6 +1027,44 @@ class HyperDiveMcpServer:
                         active_win = fresh_step.delta.active_window
                 except Exception:
                     pass
+
+            # 2. If a click/double_click/right_click step lacks valid `id` and `(x, y)` but has
+            # `label` or `text`, resolve it against live UIA nodes automatically!
+            needs_label_heal = any(
+                s.op.value in ("click", "double_click", "right_click")
+                and (s.x is None or s.y is None)
+                and (s.id is None or s.id not in self._node_map)
+                and (s.label or s.text)
+                for s in batch.actions
+            )
+            if needs_label_heal:
+                from dataclasses import replace as _dc_replace
+
+                refreshed_once = False
+                healed_actions = []
+                for s in batch.actions:
+                    if (
+                        s.op.value in ("click", "double_click", "right_click")
+                        and (s.x is None or s.y is None)
+                        and (s.id is None or s.id not in self._node_map)
+                        and (s.label or s.text)
+                    ):
+                        hint = (s.label or s.text or "").strip()
+                        matched = self._find_node_by_label(hint)
+                        if matched is None and not refreshed_once:
+                            refreshed_once = True
+                            try:
+                                fresh_step = self.perception.step(force_full=True, update_hud=False)
+                                self._refresh_node_map(fresh_step.delta)
+                                if fresh_step.delta.active_window.exe:
+                                    active_win = fresh_step.delta.active_window
+                                matched = self._find_node_by_label(hint)
+                            except Exception:
+                                matched = None
+                        if matched is not None:
+                            s = _dc_replace(s, id=matched.id)
+                    healed_actions.append(s)
+                batch = _dc_replace(batch, actions=healed_actions)
 
             start_hwnd = active_win.hwnd
             pre_ver = (

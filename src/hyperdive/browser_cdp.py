@@ -227,6 +227,59 @@ class BrowserCdpClient:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    def close_tabs(
+        self,
+        *,
+        query: str = "",
+        keep: str = "",
+        control_mode: ControlMode = ControlMode.CONTROL,
+    ) -> dict[str, Any]:
+        base = self.discover_base_url()
+        if base is None:
+            return {"cdp_available": False, "closed": 0}
+        tabs = self.list_tabs()
+        if not tabs:
+            return {"cdp_available": True, "closed": 0, "remaining_tabs": []}
+        q_low = query.strip().lower()
+        k_low = keep.strip().lower()
+        if k_low:
+            keepers = [t for t in tabs if k_low in t.title.lower() or k_low in t.url.lower()]
+            if not keepers:
+                return {
+                    "cdp_available": True,
+                    "closed": 0,
+                    "reason": f"keep_target_not_found:{keep}",
+                    "remaining_tabs": [t.to_dict() for t in tabs[:15]],
+                }
+            keeper_ids = {t.id for t in keepers}
+            to_close = [t for t in tabs if t.id not in keeper_ids]
+        elif q_low:
+            to_close = [t for t in tabs if q_low in t.title.lower() or q_low in t.url.lower()]
+        else:
+            return {"cdp_available": True, "closed": 0, "reason": "provide query or keep"}
+
+        if control_mode != ControlMode.CONTROL:
+            return {
+                "cdp_available": True,
+                "closed": 0,
+                "tutor_mode": True,
+                "would_close": [t.to_dict() for t in to_close],
+            }
+        closed_titles: list[str] = []
+        for tab in to_close:
+            try:
+                httpx.get(f"{base}/json/close/{tab.id}", timeout=1.5)
+                closed_titles.append(tab.title)
+            except Exception:
+                continue
+        remaining = self.list_tabs()
+        return {
+            "cdp_available": True,
+            "closed": len(closed_titles),
+            "closed_titles": closed_titles,
+            "remaining_tabs": [t.to_dict() for t in remaining[:15]],
+        }
+
     def navigate(
         self,
         url: str,

@@ -42,6 +42,16 @@ _FOCUS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CLOSE_OTHER_TABS_RE = re.compile(
+    r"^(?:hey\s+hyperdive[,\s]+)?(?:please\s+)?close\s+.*?\btabs?\s+(?:except|other\s+than)\s+(?:for\s+)?(.+?)[.!?]*$",
+    re.IGNORECASE,
+)
+
+_CLOSE_NAMED_TAB_RE = re.compile(
+    r"^(?:hey\s+hyperdive[,\s]+)?(?:please\s+)?close\s+(?:the\s+)?(.+?)\s+tab[.!?]*$",
+    re.IGNORECASE,
+)
+
 _OPEN_APP_RE = re.compile(
     r"^(?:hey\s+hyperdive[,\s]+)?(?:please\s+|can\s+you\s+)?(?:open|launch|start)\s+(?:the\s+)?(.+?)[.!?]*$",
     re.IGNORECASE,
@@ -172,6 +182,42 @@ def try_fast_intent(text: str, tool_srv: Any) -> FastIntentResult | None:
                     tool_result=foc_res,
                 )
             # Not currently open — let Gemini 4 Live decide whether to open it or ask!
+            return None
+
+    m_close_except = _CLOSE_OTHER_TABS_RE.match(raw)
+    if m_close_except is not None:
+        keep_target = _TRAILING_NOISE_RE.sub("", m_close_except.group(1)).strip(" ,")
+        if keep_target:
+            cl_res = tool_srv.call_tool("browser_action", {"action": "close_tabs", "keep": keep_target})
+            if cl_res.get("closed", 0) > 0 or cl_res.get("tutor_mode"):
+                label = f"Closed {cl_res.get('closed', 0)} tab(s), kept {keep_target}"
+                _notify_hud(tool_srv, label)
+                return FastIntentResult(
+                    handled=True,
+                    intent="close_other_tabs",
+                    summary=label,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    tool_name="browser_action",
+                    tool_result=cl_res,
+                )
+            return None
+
+    m_close_named = _CLOSE_NAMED_TAB_RE.match(raw)
+    if m_close_named is not None:
+        tab_q = _TRAILING_NOISE_RE.sub("", m_close_named.group(1)).strip(" ,")
+        if tab_q and tab_q.lower() not in ("this", "current", "the", "active"):
+            cl_res = tool_srv.call_tool("browser_action", {"action": "close_tabs", "query": tab_q})
+            if cl_res.get("closed", 0) > 0 or cl_res.get("tutor_mode"):
+                label = f"Closed '{tab_q}' tab"
+                _notify_hud(tool_srv, label)
+                return FastIntentResult(
+                    handled=True,
+                    intent="close_named_tab",
+                    summary=label,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    tool_name="browser_action",
+                    tool_result=cl_res,
+                )
             return None
 
     if _COMPOUND_OR_LLM_RE.search(raw):

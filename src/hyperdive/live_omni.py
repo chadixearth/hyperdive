@@ -50,12 +50,12 @@ LIVE_SYSTEM_INSTRUCTION = (
     "   - Use `open_app` only for an app not currently open (e.g., `camera`, `mspaint.exe`, `notepad.exe`) or a specific new URL.\n"
     "4. MINIMUM ROUND-TRIPS:\n"
     "   - Never call `get_screen_delta` before `focus_window`, `browser_action`, `open_app`, or `draw_on_canvas`.\n"
-    "   - For web pages when CDP is active, prefer `browser_action` (`read_page`, `click`, `fill`, `switch_tab`) over slow pixel loops.\n"
-    "   - Batch consecutive clicks/typing/hotkeys into ONE `act_batch` call.\n"
+    "   - `browser_action` works on ALL Chrome/Edge windows (even without CDP!): use `browser_action(action='navigate', url='https://www.youtube.com/results?search_query=...')` for 1-step web searches, `browser_action(action='switch_tab', query='...')` to jump tabs, and `browser_action(action='close_tabs', keep='Facebook')` or `query='Twitch'` to close tabs cleanly!\n"
+    "   - For `act_batch` clicks, pass `id`, `[x, y]`, OR `label` (visible button/link text — HyperDive auto-finds it!). Batch consecutive clicks/typing/hotkeys into ONE `act_batch` call.\n"
     "5. FOR ANY DRAWING, CHESSBOARD, GRID, DIAGRAM, OR ILLUSTRATION: ALWAYS use `draw_on_canvas`.\n"
     "6. For complex reasoning or dense UIs, call `smart_plan(task)` first.\n"
-    "7. LANGUAGE (STRICT): ALWAYS understand, transcribe, and speak ONLY in English (en-US) unless the user "
-    "explicitly asks to switch languages. Ignore ambient noise/static and NEVER spontaneously reply in Spanish or another language."
+    "7. LANGUAGE & NOISE GUARD (STRICT): ALWAYS understand, transcribe, and speak ONLY in English (en-US) unless the user "
+    "explicitly asks to switch languages. Ignore ambient noise, video audio bleed, or stray 1-word non-English artifacts (like 'Ciao', 'Claro', 'die') — stay completely silent if there is no clear user request."
 )
 
 
@@ -211,7 +211,7 @@ def _gemini_tool_declarations() -> list[dict[str, Any]]:
             "text": {"type": "STRING", "description": "Text to type or copy."},
             "keys": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Hotkey combo, e.g. ['ctrl','s']."},
             "app": {"type": "STRING", "description": "App executable or URL for op='open_app', e.g. 'mspaint.exe'."},
-            "label": {"type": "STRING"},
+            "label": {"type": "STRING", "description": "Visible button/link text to auto-find and click if id/(x,y) are omitted."},
             "delta": {"type": "INTEGER"},
             "timeout_ms": {"type": "INTEGER"},
         },
@@ -227,7 +227,6 @@ def _gemini_tool_declarations() -> list[dict[str, Any]]:
             params: dict[str, Any] = {
                 "type": "OBJECT",
                 "properties": {
-                    "epoch": {"type": "INTEGER", "description": "Current epoch (from get_screen_delta or 1)."},
                     "speech": {"type": "STRING", "description": "Short description of this batch."},
                     "actions": {
                         "type": "ARRAY",
@@ -394,13 +393,15 @@ class GeminiLiveAdapter:
             setup["proactivity"] = {"proactiveVideo": True}
         if self.config.input_mode == "voice":
             setup["inputAudioTranscription"] = {}
+            # Per Gemini Live API docs: LOW start sensitivity prevents background room/speaker noise
+            # from triggering phantom foreign-word transcripts, while HIGH end sensitivity stays snappy.
             setup["realtimeInputConfig"] = {
                 "automaticActivityDetection": {
                     "disabled": False,
-                    "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
                     "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-                    "prefixPaddingMs": 100,
-                    "silenceDurationMs": 280,
+                    "prefixPaddingMs": 140,
+                    "silenceDurationMs": 420,
                 }
             }
         if modality == "AUDIO":
@@ -545,7 +546,11 @@ class GeminiLiveAdapter:
                 call_epoch = self.clock.current
                 if self.tool_server is not None:
                     try:
-                        res = await asyncio.to_thread(self.tool_server.call_tool, name, args)
+                        # Client owns concurrency epoch in Live mode — never fail on LLM guessing an old epoch!
+                        call_args = dict(args) if isinstance(args, dict) else {}
+                        if name == "act_batch":
+                            call_args["epoch"] = call_epoch
+                        res = await asyncio.to_thread(self.tool_server.call_tool, name, call_args)
                         # If inspect_screen returned an image payload, push the crisp gridded JPEG
                         # over realtimeInput.video and pass lightweight JSON metadata in toolResponse.
                         if name == "inspect_screen" and isinstance(res, dict) and "_mcp_content" in res:
@@ -784,7 +789,10 @@ class OpenAiRealtimeOmniAdapter:
             call_epoch = self.clock.current
             if self.tool_server is not None:
                 try:
-                    res = await asyncio.to_thread(self.tool_server.call_tool, name, args)
+                    call_args = dict(args) if isinstance(args, dict) else {}
+                    if name == "act_batch":
+                        call_args["epoch"] = call_epoch
+                    res = await asyncio.to_thread(self.tool_server.call_tool, name, call_args)
                 except Exception as exc:
                     res = {"error": f"{type(exc).__name__}: {exc}"}
             else:

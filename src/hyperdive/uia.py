@@ -560,6 +560,66 @@ class UiaInspector:
         )
         return delta, len(raw_elements), (time.perf_counter() - t0) * 1000.0
 
+    def list_browser_tabs(self, hwnd: int, *, exe: str = "") -> list[dict[str, object]]:
+        """Extract all visible browser TabItem elements from a Chrome/Edge/Brave/Firefox HWND in ~20ms (zero CDP)."""
+        if not hwnd or self._uia is None or self._uia_mod is None or self._cache_request is None:
+            return []
+        screen_w, screen_h = get_primary_screen_size()
+        tabs: list[dict[str, object]] = []
+        try:
+            root = self._uia.ElementFromHandle(int(hwnd))
+            if not root:
+                return []
+            tab_cond = getattr(self, "_tab_condition", None)
+            if tab_cond is None:
+                tab_cond = self._uia.CreatePropertyCondition(
+                    self._uia_mod.UIA_ControlTypePropertyId,
+                    50019,  # UIA_TabItemControlTypeId
+                )
+                self._tab_condition = tab_cond
+            arr = root.FindAllBuildCache(
+                self._uia_mod.TreeScope_Subtree,
+                tab_cond,
+                self._cache_request,
+            )
+            if not arr:
+                return []
+            total = int(arr.Length)
+            for idx in range(min(total, 60)):
+                el = arr.GetElement(idx)
+                try:
+                    name = (el.CachedName or "").strip()
+                    if not name:
+                        continue
+                    raw_rect = el.CachedBoundingRectangle
+                    rect = Rect.from_ltrb(
+                        int(raw_rect.left),
+                        int(raw_rect.top),
+                        int(raw_rect.right),
+                        int(raw_rect.bottom),
+                    ).clip(screen_w, screen_h)
+                    if rect.w < 12 or rect.h < 10:
+                        continue
+                    # Browser tab strip always sits near the top of the window (skip in-page ARIA tabs!).
+                    if rect.y > 160:
+                        continue
+                    tabs.append(
+                        {
+                            "hwnd": int(hwnd),
+                            "exe": exe,
+                            "title": name[:120],
+                            "rect": rect.to_list(),
+                            "cx": rect.x + rect.w // 2,
+                            "cy": rect.y + rect.h // 2,
+                        }
+                    )
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        tabs.sort(key=lambda t: int(t["rect"][0]))  # Left-to-right visual tab order
+        return tabs
+
     def close(self) -> None:
         if self._events is not None:
             self._events.stop()

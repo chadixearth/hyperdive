@@ -339,3 +339,66 @@ def test_focus_window_session_memory_tab_recovery_and_anti_duplicate_open_app() 
     ctx = srv.session_context_summary()
     assert "OPEN WINDOWS RIGHT NOW" in ctx
     assert "RECENT ACTIONS THIS SESSION" in ctx
+
+
+def test_browser_action_uia_tabs_close_tabs_navigate_and_self_healing_label_click() -> None:
+    from hyperdive.browser_cdp import BrowserCdpClient
+
+    perc = _FakePerception()
+    driver = _RecordingDriver()
+    focused: list[int] = []
+    windows = [
+        {"hwnd": 801, "exe": "chrome.exe", "title": "Facebook - Google Chrome", "minimized": False, "rect": [0, 0, 1920, 1040]},
+    ]
+    uia_tabs = [
+        {"hwnd": 801, "exe": "chrome.exe", "title": "Facebook", "rect": [40, 0, 200, 44], "cx": 140, "cy": 22},
+        {"hwnd": 801, "exe": "chrome.exe", "title": "Twitch", "rect": [250, 0, 200, 44], "cx": 350, "cy": 22},
+        {"hwnd": 801, "exe": "chrome.exe", "title": "YouTube", "rect": [460, 0, 200, 44], "cx": 560, "cy": 22},
+    ]
+    srv = HyperDiveMcpServer(
+        perception=perc,  # type: ignore[arg-type]
+        control_mode=ControlMode.CONTROL,
+        driver=driver,
+        enable_hud=False,
+        enable_killswitch=False,
+        get_active_window=lambda: perc.win,
+        list_windows_fn=lambda: windows,
+        focus_hwnd_fn=lambda h: (focused.append(h), True)[1],
+        list_tabs_fn=lambda _h, _e: list(uia_tabs),
+        cdp=BrowserCdpClient(ports=(), negative_cache_s=60.0),
+        memory=ProceduralMemory(":memory:"),
+    )
+
+    # 1. list_tabs works via UIA even with zero CDP!
+    lt = srv.call_tool("browser_action", {"action": "list_tabs"})
+    assert lt["backend"] == "uia"
+    assert [t["title"] for t in lt["tabs"]] == ["Facebook", "Twitch", "YouTube"]
+
+    # 2. switch_tab clicks the exact UIA TabItem!
+    sw = srv.call_tool("browser_action", {"action": "switch_tab", "query": "Twitch"})
+    assert sw["backend"] == "uia" and sw["switched"] is True
+    assert ("click", 350, 22, "left", 1) in driver.events
+
+    # 3. close_tabs(keep="Facebook") middle-clicks YouTube THEN Twitch RIGHT-TO-LEFT (keeping Facebook!).
+    driver.events.clear()
+    cl = srv.call_tool("browser_action", {"action": "close_tabs", "keep": "Facebook"})
+    assert cl["backend"] == "uia" and cl["closed"] == 2
+    assert cl["closed_titles"] == ["YouTube", "Twitch"]  # Right-to-left order!
+    assert driver.events == [
+        ("click", 560, 22, "middle", 1),
+        ("click", 350, 22, "middle", 1),
+    ]
+
+    # 4. navigate without CDP falls back cleanly to open_app (never returns dead navigated=False!).
+    nav = srv.call_tool("browser_action", {"action": "navigate", "url": "youtube.com/results?search_query=Coco+Martin"})
+    assert nav["navigated"] is True
+    assert ("open_app", "https://youtube.com/results?search_query=Coco+Martin") in driver.events
+
+    # 5. Self-healing click(label="Save changes") inside act_batch resolves node 14 automatically!
+    driver.events.clear()
+    heal = srv.call_tool(
+        "act_batch",
+        {"epoch": perc.clock.current, "actions": [{"op": "click", "label": "Save changes"}]},
+    )
+    assert heal["completed"] is True
+    assert ("click", 460, 318, "left", 1) in driver.events

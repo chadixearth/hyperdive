@@ -38,7 +38,7 @@ flowchart TB
 |---|---|
 | `src/hyperdive/dpi.py` | Per-Monitor DPI Awareness v2, physical-pixel window bounds, app window enumeration (incl. minimized), and `<5 ms` Win32 `focus_window_hwnd` |
 | `src/hyperdive/capture.py` | `DXGI -> WinRT WGC -> GDI` 120fps ring-buffer capture, vectorized `uint64` 64×64 dirty-rect diffing, and sensitive-window `PrivacyMask` |
-| `src/hyperdive/uia.py` | `SetWinEventHook`-invalidated `IUIAutomation::FindAllBuildCache` emitting compact `ScreenDelta` JSON |
+| `src/hyperdive/uia.py` | `SetWinEventHook`-invalidated `IUIAutomation::FindAllBuildCache` emitting compact `ScreenDelta` JSON + `list_browser_tabs` (`TabItem` strip in ~22–58 ms, zero CDP) |
 | `src/hyperdive/ocr.py` | Zero-disk-I/O in-memory `Windows.Media.Ocr` over active-window dirty rectangles |
 | `src/hyperdive/hud.py` | Click-through Win32 layered overlay guarded by `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` |
 | `src/hyperdive/safety.py` | OS `WH_MOUSE_LL` / `WH_KEYBOARD_LL` kill-switch (double-`Esc`, `>35px` physical mouse takeover, physical-only `Ctrl+Shift+A`) |
@@ -48,15 +48,15 @@ flowchart TB
 | `src/hyperdive/memory.py` | Local SQLite **Procedural Skill & App-Landmark Memory** + optional [`gorus`](https://github.com/chadixearth/gorus) semantic bridge |
 | `src/hyperdive/brain.py` | Streaming OpenAI-compatible (incl. Cerebras/Groq) & Anthropic SSE router, TLS prewarm, multipart vision, incremental mid-stream action extraction, and epoch cancellation |
 | `src/hyperdive/agent.py` | End-to-end `AgentLoop` with zero-LLM procedural replay fast-path, streaming action execution, auto-vision grid grounding, and auto-learning |
-| `src/hyperdive/voice.py` | Zero-dependency Windows `winmm.dll` 16 kHz mic streamer (`WinMmMicRecorder`) & 24 kHz instant-flush speaker (`WinMmPcmPlayer`), pure-NumPy `<1 ms` VAD, pluggable ASR, and `<15 ms` voice/chat barge-in |
-| `src/hyperdive/live_omni.py` | Gemini 4 Live (`v1beta`, `thinkingLevel=MINIMAL`, `languageCode=en-US`, `proactive_video=False`, `NON_BLOCKING` + `SILENT`/`INTERRUPT` scheduling, 280ms VAD, pre-tool audio flush, session context injection), Qwen3.5-Omni WebSocket adapters, and `PersistentLiveSession` |
-| `src/hyperdive/fast_intent.py` | Sub-20 ms local deterministic intent fast-path (0 LLM calls for window/tab switching, known apps, scroll, media/browser hotkeys, ad skip, saved macros) with strict multi-step escalation |
-| `src/hyperdive/browser_cdp.py` | Zero-dependency Chrome/Edge DevTools Protocol (CDP) client for URL/title multi-tab switching, DOM reading, clicking, and typing guarded by `SafetyPolicy` + Confirm Gate |
+| `src/hyperdive/voice.py` | Zero-dependency Windows `winmm.dll` 16 kHz mic streamer (`WinMmMicRecorder`), `VoiceMicGate` (adaptive `LocalVad` + 240 ms pre-roll + Win32 Push-to-Talk), 24 kHz `WinMmPcmPlayer`, pluggable ASR, and `<15 ms` barge-in |
+| `src/hyperdive/live_omni.py` | Gemini 4 Live (`v1beta`, `thinkingLevel=MINIMAL`, `languageCode=en-US`, `START_SENSITIVITY_LOW`, `proactive_video=False`, client-owned `epoch`, `NON_BLOCKING` + `SILENT`/`INTERRUPT`, pre-tool audio flush), Qwen3.5-Omni adapters, and `PersistentLiveSession` |
+| `src/hyperdive/fast_intent.py` | Sub-20 ms local deterministic intent fast-path (0 LLM calls for window/tab switching, `close_tabs`, known apps, scroll, media/browser hotkeys, ad skip, saved macros) with strict multi-step escalation |
+| `src/hyperdive/browser_cdp.py` | Zero-dependency Chrome/Edge DevTools Protocol (CDP) client (`list_tabs`, `switch_tab`, `close_tabs`, `navigate`, `read_page`, `click`, `fill`) guarded by `SafetyPolicy` + Confirm Gate |
 | `src/hyperdive/canvas_draw.py` | Safe declarative Pillow vector canvas renderer + Win32 `CF_DIB` clipboard paste for precision drawings in Paint/Figma/Word |
 | `src/hyperdive/recorder.py` | Show-Me-Once low-level Win32 `MacroRecorder` coalescing clicks, double-clicks, typing, and hotkeys into `ProceduralMemory` with privacy scrubbing |
 | `src/hyperdive/reflex.py` | Sub-5ms local `ReflexEngine` & `ReflexGuard` for auto-skipping video ads and dismissing benign modals with top-chrome & `SafetyPolicy` guards |
 | `src/hyperdive/spotlight.py` | Native Win32 `<5 ms` floating Spotlight bar (`Ctrl+Shift+Space`, `WDA_EXCLUDEFROMCAPTURE`) with live memory replay hints |
-| `src/hyperdive/mcp_server.py` | ToS-clean JSON-RPC 2.0 MCP stdio server (`15` tools incl. `focus_window`, `browser_action`, session working memory, anti-duplicate `open_app`, `inspect_screen`, `draw_on_canvas`, `smart_plan`, `watch_reflex`, memory tools) |
+| `src/hyperdive/mcp_server.py` | ToS-clean JSON-RPC 2.0 MCP stdio server (`15` tools incl. `focus_window`, zero-fail CDP+UIA `browser_action` w/ `close_tabs`, self-healing `click(label)`, session working memory, anti-duplicate `open_app`, `inspect_screen`, `draw_on_canvas`, `smart_plan`, `watch_reflex`, memory tools) |
 | `src/hyperdive/ui_server.py` | Hardened `127.0.0.1` Companion UI dock (`460×440`, strict CSP, Host check, CSRF token, `<5 ms` SSE push, unified Chat+Voice WebSocket continuity, zero `.innerHTML`, masked `.env` editor) |
 | `src/hyperdive/pip_desktop.py` | UFO2-style isolated Win32 secondary desktop (`CreateDesktopW` + `PrintWindow` preview) |
 

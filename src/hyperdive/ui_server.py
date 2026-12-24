@@ -43,7 +43,7 @@ from hyperdive.protocol import AbortReason, ControlMode, EpochClock
 from hyperdive.recorder import MacroRecorder
 from hyperdive.reflex import ReflexConfig, ReflexEngine, ReflexGuard
 from hyperdive.spotlight import SpotlightBar
-from hyperdive.voice import FullDuplexVoiceController, WinMmMicRecorder, WinMmPcmPlayer
+from hyperdive.voice import FullDuplexVoiceController, VoiceMicGate, WinMmMicRecorder, WinMmPcmPlayer
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 
@@ -491,7 +491,7 @@ class HyperDiveUiController:
         self._push_event("abort", f"Stopped active task (epoch -> {evt.epoch}).")
         return {"epoch": evt.epoch, "stopped": True}
 
-    def start_voice_session(self, provider: str = "gemini_live") -> dict[str, Any]:
+    def start_voice_session(self, provider: str = "gemini_live", *, ptt: bool = False) -> dict[str, Any]:
         """Start hands-free full-duplex Live Voice (16kHz WinMM mic -> Gemini 4 Live -> 24kHz speakers + 1FPS screen)."""
         if self._voice_live_active and self._live_mic is not None and self._live_mic.recording:
             return {"active": True, "provider": provider}
@@ -629,7 +629,16 @@ class HyperDiveUiController:
             pass
 
         voice_start_epoch = perc.clock.current
-        speech_tail_until = [0.0]
+        mic_gate = VoiceMicGate(
+            on_send_pcm=session.send_audio_pcm,
+            on_speech_end=session.send_audio_end,
+            is_ai_speaking=lambda: bool(self._live_audio_player and self._live_audio_player.is_speaking),
+            ptt=ptt,
+            rms_threshold=0.032,
+            onset_frames=3,
+            hangover_frames=12,
+            pre_roll_chunks=6,
+        )
 
         def _on_mic_chunk(pcm: bytes, rms: float) -> None:
             # Double-Esc hardware kill-switch immediately silences AI playback and mutes mic.
@@ -647,19 +656,7 @@ class HyperDiveUiController:
                     daemon=True,
                 ).start()
                 return
-            # Soft echo gate while laptop speaker is outputting AI voice (headphones bypass easily).
-            if self._live_audio_player is not None and self._live_audio_player.is_speaking and rms < 0.06:
-                return
-            # Gentle ambient noise squelch: zero out tiny steady room hiss (<0.008 RMS) outside a
-            # 650ms speech tail so server VAD never hallucinates foreign words from mic static.
-            now = time.perf_counter()
-            if rms >= 0.008:
-                speech_tail_until[0] = now + 0.65
-                session.send_audio_pcm(pcm)
-            elif now <= speech_tail_until[0]:
-                session.send_audio_pcm(pcm)
-            else:
-                session.send_audio_pcm(b"\x00" * len(pcm))
+            mic_gate.feed(pcm, rms)
 
         mic = WinMmMicRecorder(on_chunk=_on_mic_chunk)
         try:
@@ -1441,6 +1438,7 @@ class HyperDiveUiServer:
                     if path == "/api/voice/start":
                         res = parent.controller.start_voice_session(
                             provider=str(body.get("provider", "gemini_live")),
+                            ptt=bool(body.get("ptt", False)),
                         )
                         self._send_json(HTTPStatus.OK, res)
                         return

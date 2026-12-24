@@ -13,6 +13,7 @@ from hyperdive.voice import (
     LocalVad,
     PCM_FRAME_SAMPLES,
     PCM_INPUT_RATE,
+    VoiceMicGate,
     WhisperHttpAsr,
     WinMmMicRecorder,
     WinMmPcmPlayer,
@@ -163,3 +164,57 @@ def test_winmm_pcm_player_is_speaking_window() -> None:
         assert not player.is_speaking
     finally:
         player.close()
+
+
+def test_voice_mic_gate_drops_room_noise_flushes_preroll_and_supports_ptt() -> None:
+    silence, speech = _make_frames()
+    sent: list[bytes] = []
+    ended: list[int] = []
+    gate = VoiceMicGate(
+        on_send_pcm=sent.append,
+        on_speech_end=lambda: ended.append(1),
+        rms_threshold=0.03,
+        onset_frames=2,
+        hangover_frames=2,
+        pre_roll_chunks=3,
+    )
+
+    # Quiet noise/silence is NEVER forwarded (eliminates phantom foreign-word transcripts!).
+    for _ in range(5):
+        assert gate.feed(silence, 0.002) is False
+    assert sent == []
+    assert gate.chunks_dropped == 5
+
+    # Sustained speech flushes rolling pre-roll buffer + live speech so first syllable isn't clipped.
+    gate.feed(speech, 0.25)
+    gate.feed(speech, 0.25)
+    assert len(sent) >= 3
+    assert gate.active
+
+    # Trailing silence calls on_speech_end() cleanly and returns to idle drop mode.
+    gate.feed(silence, 0.001)
+    gate.feed(silence, 0.001)
+    assert ended == [1]
+    assert not gate.active
+    prev_len = len(sent)
+    assert gate.feed(silence, 0.001) is False
+    assert len(sent) == prev_len
+
+    # Push-to-Talk mode drops loud audio when key is released, streams while held, signals end on release.
+    ptt_state = {"down": False}
+    ptt_sent: list[bytes] = []
+    ptt_end: list[int] = []
+    ptt_gate = VoiceMicGate(
+        on_send_pcm=ptt_sent.append,
+        on_speech_end=lambda: ptt_end.append(1),
+        ptt=True,
+        is_ptt_down=lambda: ptt_state["down"],
+    )
+    assert ptt_gate.feed(speech, 0.35) is False
+    assert ptt_sent == []
+    ptt_state["down"] = True
+    assert ptt_gate.feed(speech, 0.35) is True
+    assert len(ptt_sent) == 1
+    ptt_state["down"] = False
+    assert ptt_gate.feed(speech, 0.35) is False
+    assert ptt_end == [1]

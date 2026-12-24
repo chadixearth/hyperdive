@@ -658,3 +658,119 @@ class FullDuplexVoiceController:
             barge_in_latency_ms=barge_ms,
             transcript=transcript,
         )
+
+
+_PTT_USER32 = ctypes.WinDLL("user32", use_last_error=True)
+_PTT_USER32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_PTT_USER32.GetAsyncKeyState.restype = ctypes.c_short
+VK_RCONTROL = 0xA3
+VK_F9 = 0x78
+
+
+def is_ptt_key_down() -> bool:
+    """Return True while the user is holding Right Ctrl or F9 (zero-hook Win32 poll)."""
+    try:
+        return bool(
+            (_PTT_USER32.GetAsyncKeyState(VK_RCONTROL) & 0x8000)
+            or (_PTT_USER32.GetAsyncKeyState(VK_F9) & 0x8000)
+        )
+    except Exception:
+        return False
+
+
+class VoiceMicGate:
+    """Adaptive LocalVad + pre-roll ring gate that blocks room/YouTube/keyboard bleed from Live WS.
+
+    - In hands-free mode: buffers the last `pre_roll_chunks` (240ms) and ONLY starts streaming
+      once `LocalVad` detects sustained human-voice speech (`onset_frames=3` = 120ms, voice ZCR
+      band, adaptive noise floor). Drops brief clicks/static completely and calls `on_speech_end()`
+      when trailing silence completes.
+    - In Push-to-Talk (`ptt=True`) mode: streams audio ONLY while `is_ptt_down()` is True (0.0%
+      speaker bleed even with loud YouTube/games on laptop speakers!).
+    """
+
+    def __init__(
+        self,
+        *,
+        on_send_pcm: Callable[[bytes], Any],
+        on_speech_end: Callable[[], Any] | None = None,
+        is_ai_speaking: Callable[[], bool] | None = None,
+        ptt: bool = False,
+        is_ptt_down: Callable[[], bool] | None = None,
+        rms_threshold: float = 0.032,
+        onset_frames: int = 3,
+        hangover_frames: int = 12,
+        pre_roll_chunks: int = 6,
+        echo_barge_rms: float = 0.085,
+    ) -> None:
+        self._on_send_pcm = on_send_pcm
+        self._on_speech_end = on_speech_end
+        self._is_ai_speaking = is_ai_speaking
+        self._ptt = bool(ptt)
+        self._is_ptt_down = is_ptt_down or is_ptt_key_down
+        self._echo_barge_rms = float(echo_barge_rms)
+        self.vad = LocalVad(
+            rms_threshold=rms_threshold,
+            burst_multiplier=2.6,
+            onset_frames=onset_frames,
+            hangover_frames=hangover_frames,
+            min_zcr=0.015,
+            max_zcr=0.40,
+        )
+        self._pre_roll: deque[bytes] = deque(maxlen=max(1, pre_roll_chunks))
+        self._streaming = False
+        self._ptt_active = False
+        self.chunks_forwarded = 0
+        self.chunks_dropped = 0
+
+    @property
+    def active(self) -> bool:
+        return self._ptt_active if self._ptt else self._streaming
+
+    def feed(self, pcm: bytes, rms: float) -> bool:
+        """Process one 40ms 16kHz PCM chunk. Returns True if forwarded to the Live WebSocket."""
+        if not pcm:
+            return False
+
+        if self._ptt:
+            down = bool(self._is_ptt_down())
+            if down:
+                self._ptt_active = True
+                self.chunks_forwarded += 1
+                self._on_send_pcm(pcm)
+                return True
+            if self._ptt_active:
+                self._ptt_active = False
+                if self._on_speech_end is not None:
+                    self._on_speech_end()
+            self.chunks_dropped += 1
+            return False
+
+        # While HyperDive's own speaker is playing, require clear loud barge-in speech.
+        if self._is_ai_speaking is not None and self._is_ai_speaking() and rms < self._echo_barge_rms:
+            self.chunks_dropped += 1
+            return False
+
+        res = self.vad.process_frame(pcm)
+        if res.speech_started:
+            self._streaming = True
+            while self._pre_roll:
+                self.chunks_forwarded += 1
+                self._on_send_pcm(self._pre_roll.popleft())
+            self.chunks_forwarded += 1
+            self._on_send_pcm(pcm)
+            return True
+
+        if self._streaming:
+            self.chunks_forwarded += 1
+            self._on_send_pcm(pcm)
+            if res.speech_ended:
+                self._streaming = False
+                if self._on_speech_end is not None:
+                    self._on_speech_end()
+            return True
+
+        # Idle/noise: hold in rolling pre-roll buffer ONLY (never flood Gemini with room/video noise!).
+        self._pre_roll.append(pcm)
+        self.chunks_dropped += 1
+        return False

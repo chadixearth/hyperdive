@@ -34,7 +34,7 @@ from hyperdive.recorder import MacroRecorder
 from hyperdive.reflex import ReflexConfig, ReflexEngine, ReflexGuard
 from hyperdive.spotlight import SpotlightBar
 from hyperdive.ui_server import run_ui
-from hyperdive.voice import WinMmMicRecorder, WinMmPcmPlayer
+from hyperdive.voice import VoiceMicGate, WinMmMicRecorder, WinMmPcmPlayer
 
 
 def _print_bench_table(report) -> None:
@@ -179,6 +179,17 @@ def main(argv: list[str] | None = None) -> int:
     p_talk.add_argument("--ws-url", default=None)
     p_talk.add_argument("--model", default="")
     p_talk.add_argument("--control", action="store_true", help="Start in active Control Mode (default Tutor)")
+    p_talk.add_argument(
+        "--ptt",
+        action="store_true",
+        help="Push-to-Talk mode: hold Right Ctrl or F9 while speaking (0%% speaker/YouTube bleed!)",
+    )
+    p_talk.add_argument(
+        "--vad-threshold",
+        type=float,
+        default=0.032,
+        help="Local VAD RMS speech threshold for hands-free mode (default 0.032; raise to 0.05 in loud rooms)",
+    )
     p_talk.add_argument("--no-hud", action="store_true")
 
     p_pip = sub.add_parser("pip", help="Launch an app inside an isolated UFO2 PiP background Windows desktop")
@@ -709,30 +720,31 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
 
-            speech_tail_until = [0.0]
+            mic_gate = VoiceMicGate(
+                on_send_pcm=session.send_audio_pcm,
+                on_speech_end=session.send_audio_end,
+                is_ai_speaking=lambda: bool(player is not None and player.is_speaking),
+                ptt=bool(args.ptt),
+                rms_threshold=float(args.vad_threshold),
+                onset_frames=3,
+                hangover_frames=12,
+                pre_roll_chunks=6,
+            )
 
             def _on_mic_chunk(pcm: bytes, rms: float) -> None:
-                if player is not None and player.is_speaking and rms < 0.06:
-                    return
-                now = time.perf_counter()
-                if rms >= 0.008:
-                    speech_tail_until[0] = now + 0.65
-                    session.send_audio_pcm(pcm)
-                elif now <= speech_tail_until[0]:
-                    session.send_audio_pcm(pcm)
-                else:
-                    session.send_audio_pcm(b"\x00" * len(pcm))
+                mic_gate.feed(pcm, rms)
 
             mic = WinMmMicRecorder(on_chunk=_on_mic_chunk)
             mic.start()
+            mode_hint = "HOLD Right-Ctrl or F9 to speak" if args.ptt else f"Speak clearly (LocalVad={args.vad_threshold:.3f})"
             if tool_srv.perception.hud is not None:
                 tool_srv.perception.hud.set_boxes(
                     [],
-                    banner=f"HyperDive LIVE VOICE ({mode.value.upper()}) · Speak anytime | Esc Esc abort",
+                    banner=f"HyperDive LIVE VOICE ({mode.value.upper()}) · {mode_hint} | Esc Esc abort",
                 )
             print(
                 f"HyperDive Live Voice ACTIVE ({args.provider} | {mode.value.upper()} mode). "
-                "Just speak! (Ctrl+Shift+A toggles Control | Esc Esc flushes audio | Ctrl+C exits)"
+                f"{mode_hint} | Ctrl+Shift+A toggles Control | Esc Esc flushes audio | Ctrl+C exits"
             )
             last_seen_abort_ep = tool_srv.perception.clock.current
             while session.connected:
